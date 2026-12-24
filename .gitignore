@@ -1,0 +1,10 @@
+build/
+*.fasl
+*.o
+*.so
+*.wav
+*.rf64
+.DS_Store
+*~
+.#*
+c/test_engine
