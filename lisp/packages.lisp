@@ -125,6 +125,19 @@
    #:session-memo-1
    #:session-memo-2
    #:session-reel-angle
+   #:session-head-engage
+   #:session-take-length-frames
+   #:session-waveform-open-p
+   #:session-take-peaks
+   #:session-take-peaks-frames
+   #:session-take-peaks-dirty-p
+   #:track-wave
+   #:track-wave-track-idx
+   #:track-wave-frames
+   #:track-wave-mins
+   #:track-wave-maxs
+   #:ensure-take-peaks
+   #:invalidate-take-peaks
    #:session-flash-track
    #:session-flash-until
    #:session-pw-sources
@@ -151,10 +164,15 @@
    #:toggle-play
    #:stop-transport
    #:toggle-record
+   #:seek-to-frame
    #:return-to-zero
    #:rewind-jump
+   #:forward-jump
    #:store-memo
    #:goto-memo
+   #:rename-track
+   #:patch-track-to-source
+   #:unpatch-track
    #:set-track-gain
    #:set-track-trim
    #:set-track-pan

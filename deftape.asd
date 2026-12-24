@@ -19,4 +19,5 @@
   :components
   ((:file "lisp/fonts")
    (:file "lisp/sprites")
+   (:file "lisp/deck3d")
    (:file "lisp/window")))

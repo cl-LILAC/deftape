@@ -3,15 +3,29 @@
 (in-package #:deftape.session)
 
 (defparameter *default-track-names*
-  #("Eurorack Main" "Eurorack R" "Kick / Trig" "Acid Bass"
-    "West Pluck" "Mod Perc" "Clouds Verb" "Clouds R"
+  #("Analog 01" "Analog 02" "Analog 03" "Analog 04"
+    "Analog 05" "Analog 06" "Analog 07" "Analog 08"
     "Analog 09" "Analog 10" "Analog 11" "Analog 12"
     "Analog 13" "Analog 14" "Analog 15" "Analog 16"
     "ADAT 01" "ADAT 02" "ADAT 03" "ADAT 04"
     "ADAT 05" "ADAT 06" "ADAT 07" "ADAT 08"
     "ADAT 09" "ADAT 10" "ADAT 11" "ADAT 12"
     "ADAT 13" "ADAT 14" "ADAT 15" "ADAT 16"
-    "PW App 1" "PW App 2" "PW App 3" "Loopback"))
+    "PW App 1" "PW App 2" "PW App 3" "PW App 4"))
+
+(defparameter *legacy-demo-track-names*
+  #("Eurorack Main" "Eurorack R" "Kick / Trig" "Acid Bass"
+    "West Pluck" "Mod Perc" "Clouds Verb" "Clouds R"))
+
+(defconstant +wave-buckets+ 160)
+
+(defstruct track-wave
+  (track-idx 0 :type fixnum)
+  (frames 0 :type (unsigned-byte 64))
+  (mins (make-array +wave-buckets+ :element-type 'single-float :initial-element 0.0f0)
+        :type (simple-array single-float (*)))
+  (maxs (make-array +wave-buckets+ :element-type 'single-float :initial-element 0.0f0)
+        :type (simple-array single-float (*))))
 
 (defstruct track-state
   (index 0 :type fixnum)
@@ -73,6 +87,12 @@
   (memo-1 0 :type (unsigned-byte 64))
   (memo-2 0 :type (unsigned-byte 64))
   (reel-angle 0.0f0 :type single-float)
+  (head-engage 0.0f0 :type single-float)
+  (take-length-frames 0 :type (unsigned-byte 64))
+  (waveform-open-p nil :type boolean)
+  (take-peaks nil :type list)
+  (take-peaks-frames 0 :type (unsigned-byte 64))
+  (take-peaks-dirty-p t :type boolean)
   (flash-track -1 :type fixnum)
   (flash-until 0 :type integer)
   (pw-sources nil :type list)
@@ -354,7 +374,13 @@
               (when (and (integerp idx) (<= 0 idx (1- eng:+max-tracks+)))
                 (let ((tr (svref (session-tracks sess) idx)))
                   (when (stringp (getf tp :name))
-                    (setf (track-state-name tr) (getf tp :name)))
+                    (let ((nm (getf tp :name)))
+                      ;; Migrate untouched early demo placeholder names to clean Analog 01..08 defaults
+                      (setf (track-state-name tr)
+                            (if (and (< idx (length *legacy-demo-track-names*))
+                                     (string= nm (aref *legacy-demo-track-names* idx)))
+                                (aref *default-track-names* idx)
+                                nm))))
                   (setf (track-state-patched-p tr) (not (null (getf tp :patched)))
                         (track-state-armed-p tr) (not (null (getf tp :armed)))
                         (track-state-mon-p tr) (not (null (getf tp :mon)))
@@ -447,6 +473,20 @@
         (when (> (session-reel-angle sess) 6.283185f0)
           (decf (session-reel-angle sess) 6.283185f0))
         (setf changed t))
+      ;; Smoothly animate mechanical 3-head bridge & pinch roller engagement (0..1)
+      (let* ((target-eng (if (or playing recording) 1.0f0 0.0f0))
+             (cur-eng (session-head-engage sess))
+             (diff (- target-eng cur-eng)))
+        (when (> (abs diff) 0.005f0)
+          (let ((step (if (> diff 0.0f0) 0.18f0 -0.18f0)))
+            (setf (session-head-engage sess)
+                  (if (< (abs diff) (abs step)) target-eng (+ cur-eng step)))
+            (setf changed t))))
+      (let ((tlen (eng:engine-take-length-frames e)))
+        (when (/= tlen (session-take-length-frames sess))
+          (setf (session-take-length-frames sess) tlen
+                (session-take-peaks-dirty-p sess) t
+                changed t)))
       (let* ((pflag (if playing 1 0))
              (rflag (if recording 1 0))
              (mbps-c (if recording (round (* (eng:engine-disk-write-mbps e) 100.0d0)) 0)))
@@ -492,16 +532,89 @@
       changed)))
 
 (defun session-moving-p (sess)
-  "Return T when SESS needs high-rate UI animation (playing, recording, flashing, or live meters)."
+  "Return T when SESS needs high-rate UI animation (playing, recording, head motion, flashing, or live meters)."
   (let ((e (session-engine sess)))
     (and e
          (or (eng:engine-playing-p e)
              (eng:engine-recording-p e)
+             (let ((he (session-head-engage sess)))
+               (and (> he 0.005f0) (< he 0.995f0)))
              (>= (session-flash-track sess) 0)
              (> (session-master-peak-l sess) 0.01f0)
              (> (session-master-peak-r sess) 0.01f0)
              (loop for i below eng:+max-tracks+
                    thereis (> (track-state-peak (svref (session-tracks sess) i)) 0.01f0))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Take WAV Waveform Peak Scanner (Pure SBCL IEEE-754 Float32, Cached)
+;;; ---------------------------------------------------------------------------
+
+(defun invalidate-take-peaks (sess)
+  (setf (session-take-peaks-dirty-p sess) t))
+
+(defun u32-le (buf off)
+  (logior (aref buf off)
+          (ash (aref buf (+ off 1)) 8)
+          (ash (aref buf (+ off 2)) 16)
+          (ash (aref buf (+ off 3)) 24)))
+
+(defun u32->ieee-f32 (bits)
+  (declare (type (unsigned-byte 32) bits))
+  (let ((signed (if (logbitp 31 bits) (- bits #x100000000) bits)))
+    (sb-kernel:make-single-float signed)))
+
+(defun scan-wav-peaks (path track-idx)
+  "Scan a mono 32-bit float IEEE WAV file into a TRACK-WAVE peak envelope, or NIL if absent/empty."
+  (when (probe-file path)
+    (with-open-file (in path :direction :input :element-type '(unsigned-byte 8)
+                             :if-does-not-exist nil)
+      (when in
+        (let ((fsize (file-length in)))
+          (when (and fsize (> fsize 44))
+            (let* ((data-bytes (- fsize 44))
+                   (frames (floor data-bytes 4)))
+              (when (plusp frames)
+                (file-position in 44)
+                (let* ((tw (make-track-wave :track-idx track-idx :frames frames))
+                       (mins (track-wave-mins tw))
+                       (maxs (track-wave-maxs tw))
+                       (buf (make-array 16384 :element-type '(unsigned-byte 8)))
+                       (frames-seen 0))
+                  (dotimes (b +wave-buckets+)
+                    (setf (aref mins b) 0.0f0 (aref maxs b) 0.0f0))
+                  (loop
+                    (let ((n (read-sequence buf in)))
+                      (when (< n 4) (return))
+                      (let ((nsamp (floor n 4)))
+                        (dotimes (k nsamp)
+                          (let* ((s (u32->ieee-f32 (u32-le buf (* k 4))))
+                                 (clamped (max -1.0f0 (min 1.0f0 s)))
+                                 (b (min (1- +wave-buckets+)
+                                         (floor (* (+ frames-seen k) +wave-buckets+) frames))))
+                            (when (< clamped (aref mins b)) (setf (aref mins b) clamped))
+                            (when (> clamped (aref maxs b)) (setf (aref maxs b) clamped))))
+                        (incf frames-seen nsamp))))
+                  tw)))))))))
+
+(defun ensure-take-peaks (sess)
+  "Return cached list of TRACK-WAVE structs for the active take, scanning WAVs when dirty."
+  (when (session-take-peaks-dirty-p sess)
+    (let* ((tk (active-take sess))
+           (dir (and tk (take-directory sess tk)))
+           (waves nil)
+           (max-frames 0))
+      (when (and dir (probe-file dir))
+        (dotimes (i eng:+max-tracks+)
+          (let* ((wav (merge-pathnames (format nil "ch~2,'0d.wav" (1+ i)) dir))
+                 (tw (ignore-errors (scan-wav-peaks wav i))))
+            (when tw
+              (when (> (track-wave-frames tw) max-frames)
+                (setf max-frames (track-wave-frames tw)))
+              (push tw waves)))))
+      (setf (session-take-peaks sess) (nreverse waves)
+            (session-take-peaks-frames sess) max-frames
+            (session-take-peaks-dirty-p sess) nil)))
+  (session-take-peaks sess))
 
 ;;; ---------------------------------------------------------------------------
 ;;; User Actions
@@ -513,10 +626,14 @@
     (when tk
       (let ((e (session-engine sess)))
         (when e (eng:engine-stop e))
-        (setf (session-active-take-id sess) take-id)
+        (setf (session-active-take-id sess) take-id
+              (session-take-peaks-dirty-p sess) t)
         (let ((dir (take-directory sess tk)))
           (ensure-directories-exist dir)
-          (when e (eng:engine-set-take-dir e dir))))
+          (when e
+            (eng:engine-set-take-dir e dir)
+            (eng:engine-seek e 0))))
+      (poll-telemetry sess)
       (set-toast sess (format nil "Switched to ~a" (take-entry-label tk)))
       (save-reel sess))))
 
@@ -544,13 +661,20 @@
   (let ((e (session-engine sess)))
     (when e
       (if (eng:engine-playing-p e)
-          (eng:engine-stop e)
-          (eng:engine-play e)))))
+          (progn
+            (eng:engine-stop e)
+            (invalidate-take-peaks sess))
+          (eng:engine-play e))
+      (poll-telemetry sess))))
 
 (defun stop-transport (sess)
   "Stop playback and recording."
   (let ((e (session-engine sess)))
-    (when e (eng:engine-stop e))))
+    (when e
+      (let ((was-rec (eng:engine-recording-p e)))
+        (eng:engine-stop e)
+        (when was-rec (invalidate-take-peaks sess)))
+      (poll-telemetry sess))))
 
 (defun toggle-record (sess)
   "Toggle recording on all armed tracks."
@@ -559,6 +683,8 @@
       (if (eng:engine-recording-p e)
           (progn
             (eng:engine-record-stop e)
+            (invalidate-take-peaks sess)
+            (poll-telemetry sess)
             (set-toast sess "Punch-out: take WAVs updated"))
           (progn
             (when (zerop (armed-channel-count sess))
@@ -567,24 +693,53 @@
               (push-track-to-engine sess 0)
               (refresh-cached-counts sess))
             (eng:engine-record-start e)
+            (poll-telemetry sess)
             (set-toast sess (format nil "Recording ~d ch -> ~a"
                                     (armed-channel-count sess)
                                     (take-entry-dir-name (active-take sess)))))))))
 
+(defun seek-to-frame (sess frame &optional toast-msg)
+  "Seek transport cleanly to FRAME, updating VFD counter and reel angle immediately."
+  (let ((e (session-engine sess)))
+    (when e
+      (let* ((sr (max 1 (eng:engine-sample-rate e)))
+             (old-pos (eng:engine-position-frames e))
+             (target (max 0 (truncate frame)))
+             (delta-sec (/ (float (- target old-pos) 1.0f0) (float sr 1.0f0))))
+        (eng:engine-seek e target)
+        ;; Immediately reflect new counter & spin reels visually even when stopped
+        (setf (session-last-vfd-tenths sess) (floor (* target 10) sr))
+        (frames-to-vfd-into target sr (session-vfd-text sess))
+        (let ((spin (max -1.8f0 (min 1.8f0 (* delta-sec 0.45f0)))))
+          (setf (session-reel-angle sess)
+                (mod (+ (session-reel-angle sess) spin 6.2831855f0) 6.2831855f0)))
+        (when toast-msg
+          (set-toast sess toast-msg))))))
+
 (defun return-to-zero (sess)
   "Seek tape counter to 00:00:00.0."
-  (let ((e (session-engine sess)))
-    (when e (eng:engine-seek e 0))
-    (set-toast sess "RTZ -> 00:00:00.0")))
+  (seek-to-frame sess 0 "RTZ -> 00:00:00.0"))
 
 (defun rewind-jump (sess &optional (seconds 5))
   "Rewind transport by SECONDS."
   (let ((e (session-engine sess)))
     (when e
-      (let* ((sr (eng:engine-sample-rate e))
+      (let* ((sr (max 1 (eng:engine-sample-rate e)))
              (pos (eng:engine-position-frames e))
-             (delta (* seconds sr)))
-        (eng:engine-seek e (if (> pos delta) (- pos delta) 0))))))
+             (delta (* seconds sr))
+             (target (if (> pos delta) (- pos delta) 0)))
+        (seek-to-frame sess target)
+        (set-toast sess (format nil "REW -~ds -> ~a" seconds (session-vfd-text sess)))))))
+
+(defun forward-jump (sess &optional (seconds 5))
+  "Fast-forward transport by SECONDS."
+  (let ((e (session-engine sess)))
+    (when e
+      (let* ((sr (max 1 (eng:engine-sample-rate e)))
+             (pos (eng:engine-position-frames e))
+             (target (+ pos (* seconds sr))))
+        (seek-to-frame sess target)
+        (set-toast sess (format nil "FF +~ds -> ~a" seconds (session-vfd-text sess)))))))
 
 (defun store-memo (sess slot)
   "Store current tape frame into MEMO 1 or MEMO 2."
@@ -594,16 +749,73 @@
         (if (= slot 1)
             (setf (session-memo-1 sess) pos)
             (setf (session-memo-2 sess) pos))
-        (set-toast sess (format nil "Stored MEMO ~d" slot))
+        (set-toast sess (format nil "Stored MEMO ~d (~a)" slot (session-vfd-text sess)))
         (save-reel sess)))))
 
 (defun goto-memo (sess slot)
   "Locate transport to MEMO 1 or MEMO 2."
-  (let ((e (session-engine sess)))
+  (let ((pos (if (= slot 1) (session-memo-1 sess) (session-memo-2 sess))))
+    (seek-to-frame sess pos)
+    (set-toast sess (format nil "Located MEMO ~d -> ~a" slot (session-vfd-text sess)))))
+
+(defun rename-track (sess idx new-name)
+  "Rename track IDX to NEW-NAME (falls back to hardware default if blank) and save reel."
+  (when (<= 0 idx (1- eng:+max-tracks+))
+    (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) (or new-name "")))
+           (final (if (plusp (length trimmed))
+                      (subseq trimmed 0 (min 24 (length trimmed)))
+                      (aref *default-track-names* idx)))
+           (tr (svref (session-tracks sess) idx)))
+      (setf (track-state-name tr) final)
+      (set-toast sess (format nil "Ch ~2,'0d renamed to ~a" (1+ idx) final))
+      (save-reel sess))))
+
+(defun patch-track-to-source (sess idx src)
+  "Directly patch track IDX (and its stereo mate if next source is R pair) to PW-SOURCE SRC."
+  (let ((e (session-engine sess))
+        (tr (svref (session-tracks sess) idx)))
+    (when (and e src)
+      (eng:engine-patch-track-port e idx (pw-source-node-id src) (pw-source-port-id src))
+      (setf (track-state-patched-p tr) t
+            (track-state-source-label tr) (pw-source-label src)
+            (track-state-source-kind tr) (pw-source-kind src)
+            (track-state-source-node-id tr) (pw-source-node-id src)
+            (track-state-source-port-id tr) (pw-source-port-id src))
+      ;; If stereo-linked, auto-patch the right mate to the next port on the same node if available
+      (when (and (track-state-stereo-head-p tr) (< (1+ idx) eng:+max-tracks+))
+        (let* ((srcs (session-pw-sources sess))
+               (pos (position src srcs :test #'eq))
+               (next (and pos (< (1+ pos) (length srcs)) (nth (1+ pos) srcs))))
+          (when (and next (= (pw-source-node-id next) (pw-source-node-id src)))
+            (let ((mate (svref (session-tracks sess) (1+ idx))))
+              (eng:engine-patch-track-port e (1+ idx) (pw-source-node-id next) (pw-source-port-id next))
+              (setf (track-state-patched-p mate) t
+                    (track-state-source-label mate) (pw-source-label next)
+                    (track-state-source-kind mate) (pw-source-kind next)
+                    (track-state-source-node-id mate) (pw-source-node-id next)
+                    (track-state-source-port-id mate) (pw-source-port-id next))))))
+      (refresh-cached-counts sess)
+      (set-toast sess (format nil "Ch ~2,'0d -> ~a" (1+ idx) (pw-source-label src))))))
+
+(defun unpatch-track (sess idx)
+  "Disconnect PipeWire input link(s) on track IDX (and stereo mate if linked)."
+  (let ((e (session-engine sess))
+        (tr (svref (session-tracks sess) idx)))
     (when e
-      (let ((pos (if (= slot 1) (session-memo-1 sess) (session-memo-2 sess))))
-        (eng:engine-seek e pos)
-        (set-toast sess (format nil "Located to MEMO ~d" slot))))))
+      (eng:engine-unpatch-track e idx)
+      (setf (track-state-source-label tr) "Unpatched"
+            (track-state-source-kind tr) eng:+src-none+
+            (track-state-source-node-id tr) 0
+            (track-state-source-port-id tr) 0)
+      (when (and (track-state-stereo-head-p tr) (< (1+ idx) eng:+max-tracks+))
+        (let ((mate (svref (session-tracks sess) (1+ idx))))
+          (eng:engine-unpatch-track e (1+ idx))
+          (setf (track-state-source-label mate) "Unpatched"
+                (track-state-source-kind mate) eng:+src-none+
+                (track-state-source-node-id mate) 0
+                (track-state-source-port-id mate) 0)))
+      (refresh-cached-counts sess)
+      (set-toast sess (format nil "Ch ~2,'0d unpatched" (1+ idx))))))
 
 (defun set-track-gain (sess idx val)
   (let* ((v (max 0.0f0 (min 1.0f0 (coerce val 'single-float))))

@@ -779,13 +779,19 @@ static void rebuild_graph_catalog_locked(deftape_engine_t *eng) {
                      nd->desc[0] ? nd->desc : nd->name);
         }
 
-        if (!(nd->is_source || nd->is_app_stream)) continue;
+        if (!(nd->is_source || nd->is_app_stream || nd->is_sink)) continue;
 
         for (int pi = 0; pi < eng->port_count; pi++) {
             pw_graph_port_t *pt = &eng->ports[pi];
             if (pt->node_id != nd->id || !pt->is_output) continue;
-            /* Skip monitor ports on sinks so capture list stays clean */
-            if (strstr(pt->name, "monitor_") != NULL) continue;
+            int is_mon = (strstr(pt->name, "monitor_") != NULL);
+            /* For plain sinks, only expose monitor ports (as loopback capture options).
+             * For sources/app streams, skip redundant monitor ports. */
+            if (nd->is_sink && !nd->is_source && !nd->is_app_stream) {
+                if (!is_mon) continue;
+            } else if (is_mon) {
+                continue;
+            }
             if (eng->source_count >= DEFTAPE_MAX_PW_SOURCES) break;
 
             pw_source_entry_t *src = &eng->sources[eng->source_count++];
@@ -793,7 +799,7 @@ static void rebuild_graph_catalog_locked(deftape_engine_t *eng) {
             src->port_id = pt->id;
             snprintf(src->port_name, sizeof(src->port_name), "%s", pt->name);
 
-            if (nd->is_af16rig) {
+            if (nd->is_af16rig && !is_mon) {
                 int aux = parse_aux_index(pt->name);
                 if (aux >= 0 && aux < 16) {
                     src->kind = DEFTAPE_SRC_HW_ANALOG;
@@ -819,6 +825,13 @@ static void rebuild_graph_catalog_locked(deftape_engine_t *eng) {
                 const char *ch = strstr(pt->name, "FL") ? "L"
                                : (strstr(pt->name, "FR") ? "R" : pt->name);
                 snprintf(src->label, sizeof(src->label), "PW:%.20s %s", an, ch);
+            } else if (is_mon) {
+                src->kind = DEFTAPE_SRC_PW_APP;
+                src->sort_key = 800 + (int)(nd->id % 200);
+                const char *dn = nd->desc[0] ? nd->desc : nd->name;
+                const char *ch = strstr(pt->name, "FL") ? "L"
+                               : (strstr(pt->name, "FR") ? "R" : pt->name);
+                snprintf(src->label, sizeof(src->label), "Mon:%.18s %s", dn, ch);
             } else {
                 src->kind = DEFTAPE_SRC_HW_ANALOG;
                 src->sort_key = 300;
@@ -1032,10 +1045,18 @@ static int pw_engine_init(deftape_engine_t *eng) {
 
     pw_filter_add_listener(eng->pw_filter, &eng->filter_listener, &filter_events, eng);
 
-    /* Add 36 DSP float mono input ports */
+    /* Add 36 DSP float mono input ports with human-readable PipeWire aliases */
     char pname[32];
+    char palias[64];
     for (int i = 0; i < DEFTAPE_MAX_TRACKS; i++) {
         snprintf(pname, sizeof(pname), "in_%02d", i);
+        if (i < 16) {
+            snprintf(palias, sizeof(palias), "DEFTAPE: Analog %02d", i + 1);
+        } else if (i < 32) {
+            snprintf(palias, sizeof(palias), "DEFTAPE: ADAT %02d", i - 15);
+        } else {
+            snprintf(palias, sizeof(palias), "DEFTAPE: PW App %d", i - 31);
+        }
         filter_port_data_t *pd = pw_filter_add_port(
             eng->pw_filter,
             PW_DIRECTION_INPUT,
@@ -1044,6 +1065,7 @@ static int pw_engine_init(deftape_engine_t *eng) {
             pw_properties_new(
                 PW_KEY_FORMAT_DSP, "32 bit float mono audio",
                 PW_KEY_PORT_NAME, pname,
+                PW_KEY_PORT_ALIAS, palias,
                 NULL),
             NULL, 0);
         if (pd) {
@@ -1117,7 +1139,7 @@ static deftape_engine_t *deftape_create_impl(int enable_pipewire) {
 
     eng->use_pipewire = enable_pipewire ? 1 : 0;
     atomic_store(&eng->sample_rate, DEFTAPE_SAMPLE_RATE);
-    atomic_store(&eng->master_gain, 0.80f);
+    atomic_store(&eng->master_gain, 0.75f);
     pthread_mutex_init(&eng->take_mu, NULL);
     pthread_mutex_init(&eng->graph_mu, NULL);
 
