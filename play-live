@@ -1,0 +1,149 @@
+#!/usr/bin/env -S sbcl --script
+;;;; Open DEFTAPE as a native window inside the running Generix desktop.
+;;;; Uses out-of-process deftape-engined (zero in-process dlopen/FFI in generix-desktop).
+(require :sb-bsd-sockets)
+(require :sb-posix)
+(require :asdf)
+
+(defvar *root* (directory-namestring (truename *load-truename*)))
+(defvar *files* '("lisp/packages" "lisp/engine-client" "lisp/session" "lisp/window"))
+
+(defun fail (control &rest args)
+  (format *error-output* "~&~?~%" control args)
+  (sb-ext:exit :code 1 :abort t))
+
+(defun getenv (name)
+  (let ((v (sb-ext:posix-getenv name)))
+    (and v (string/= v "") v)))
+
+(defun source-text (form)
+  (with-standard-io-syntax
+    (let ((*print-readably* nil)) (prin1-to-string form))))
+
+;;; Build deftape-engined + libdeftape_engine.so if needed
+(let ((proc (sb-ext:run-program "make" (list "-C" *root* "all") :search t :output *standard-output* :error *error-output*)))
+  (unless (zerop (sb-ext:process-exit-code proc))
+    (fail "Failed to build deftape-engined")))
+
+(defvar *daemon-path* (namestring (truename (merge-pathnames "build/deftape-engined" *root*))))
+
+(defvar *socket*
+  (or (getenv "GENERIX_MCP_SOCKET")
+      (format nil "~a/generix/generix-mcp.sock"
+              (or (getenv "XDG_RUNTIME_DIR") (format nil "/run/user/~d" (sb-posix:getuid))))))
+
+(defun json-string (text)
+  (with-output-to-string (out)
+    (write-char #\" out)
+    (loop for c across text
+          do (case c
+               ((#\" #\\) (write-char #\\ out) (write-char c out))
+               (#\Newline (write-string "\\n" out))
+               (t (write-char c out))))
+    (write-char #\" out)))
+
+(defun ask (tool arguments)
+  (let ((socket (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (unwind-protect
+         (progn
+           (handler-case (sb-bsd-sockets:socket-connect socket *socket*)
+             (error () (fail "No Generix desktop is listening at ~a." *socket*)))
+           (let ((stream (sb-bsd-sockets:socket-make-stream socket :input t :output t :external-format :utf-8 :timeout 70)))
+             (format stream "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":~a,\"arguments\":~a}}~%"
+                     (json-string tool) arguments)
+             (finish-output stream)
+             (read-line stream)))
+      (sb-bsd-sockets:socket-close socket))))
+
+(defun in-desktop (form)
+  (let ((reply (ask "wb_eval_lisp"
+                    (format nil "{\"target\":\"live\",\"timeout_ms\":60000,\"package\":\"CL-USER\",\"code\":~a}"
+                            (json-string (source-text form))))))
+    (unless (search ":DEFTAPE-OK" reply)
+      (fail "The desktop could not do that:~%~a" reply))))
+
+(defun desktop-program ()
+  (let* ((reply (ask "sys_status" "{}"))
+         (at (search "server_pid" reply))
+         (from (and at (position-if #'digit-char-p reply :start at))))
+    (unless from (fail "The desktop did not report server_pid:~%~a" reply))
+    (sb-posix:readlink (format nil "/proc/~d/exe" (parse-integer reply :start from :junk-allowed t)))))
+
+(defun compiling (out)
+  `(let ((log (make-string-output-stream)))
+     (let ((*standard-output* log) (*error-output* log))
+       (require :sb-bsd-sockets)
+       (require :sb-posix)
+       (dolist (file ',*files*)
+         (let ((fasl (format nil "~a~a.fasl" ,out (substitute #\- #\/ file))))
+           (ensure-directories-exist fasl)
+           (multiple-value-bind (made warned failed)
+               (compile-file (format nil "~a~a.lisp" ,*root* file) :output-file fasl)
+             (declare (ignore warned))
+             (when (or failed (null made))
+               (error "~a.lisp did not compile.~%~a" file (get-output-stream-string log)))
+             (load fasl)))))
+     :deftape-ok))
+
+(defun compile-beside (program form)
+  (let* ((text (source-text (list :eval 1 (source-text form) "CL-USER" nil)))
+         (worker (sb-ext:run-program program '("--worker") :wait nil :input :stream :output :stream
+                                                           :error nil :external-format :utf-8))
+         (in (sb-ext:process-input worker))
+         (out (sb-ext:process-output worker)))
+    (format in "~6,'0X~a" (length text) text)
+    (close in)
+    (let ((reply (with-output-to-string (s)
+                   (loop for line = (read-line out nil) while line do (write-line line s)))))
+      (sb-ext:process-wait worker)
+      (unless (search ":DEFTAPE-OK" reply) (fail "~a" reply)))))
+
+(let* ((program (desktop-program))
+       (changed (max (file-write-date *daemon-path*)
+                     (reduce #'max *files* :key (lambda (f) (file-write-date (format nil "~a~a.lisp" *root* f))))))
+       (version (format nil "~36r-~36r" (sxhash (format nil "~a ~a" program (file-write-date program))) changed))
+       (out (format nil "~abuild/live/~a/" *root* version))
+       (done (format nil "~adone" out)))
+  (unless (probe-file done)
+    (format t "Compiling DEFTAPE for Generix...~%")
+    (finish-output)
+    (ensure-directories-exist done)
+    (if (search "generix-desktop" program)
+        (compile-beside program (compiling out))
+        (in-desktop (compiling out)))
+    (with-open-file (s done :direction :output :if-exists :supersede) (write-line version s)))
+  (in-desktop
+   `(let ((loaded (get :deftape :live-version)))
+      (unless (equal loaded ,out)
+        (when (find-package "DEFTAPE.GENERIX")
+          (let ((find-fn (find-symbol "DEFTAPE-WINDOW" "DEFTAPE.GENERIX")))
+            (loop for window = (and find-fn (fboundp find-fn)
+                                    (funcall find-fn (symbol-value (find-symbol "*ACTIVE-SESSION*" "GENERIX.SESSION"))))
+                  while window
+                  do (funcall (find-symbol "CLOSE-WINDOW-WITHOUT-PARKING" "GENERIX.SESSION")
+                              (funcall (find-symbol "WINDOW-ENTRY" "GENERIX.WINDOWS") window)))))
+        (funcall (find-symbol "UNREGISTER-SESSION-POLLER" "GENERIX.SESSION") :deftape)
+        (funcall (find-symbol "UNREGISTER-SESSION-HIGH-RATE-HOOK" "GENERIX.SESSION") :deftape)
+        (dolist (name '("DEFTAPE.GENERIX" "DEFTAPE.SESSION" "DEFTAPE.ENGINE"))
+          (let ((pkg (find-package name)))
+            (when pkg
+              (dolist (table '("*COMMANDS*" "*APPLICATIONS*"))
+                (let ((ht (symbol-value (find-symbol table "GENERIX.PROTOCOL"))))
+                  (loop for key in (loop for k being the hash-keys of ht collect k)
+                        when (eq pkg (symbol-package key)) do (remhash key ht))))
+              (handler-bind ((error (lambda (e)
+                                      (let ((r (find-restart 'continue e)))
+                                        (when r (invoke-restart r))))))
+                (delete-package pkg)))))
+        (setf (get :deftape :live-version) nil)
+        (require :sb-bsd-sockets)
+        (require :sb-posix)
+        (asdf:load-asd ,(format nil "~adeftape.asd" *root*))
+        (dolist (file ',*files*) (load (format nil "~a~a.fasl" ,out (substitute #\- #\/ file))))
+        (setf (symbol-value (find-symbol "*LIBRARY-PATH*" "DEFTAPE.ENGINE")) ,*daemon-path*)
+        (setf (get :deftape :live-version) ,out))
+      (unless (funcall (find-symbol "INVOKE-COMMAND" "GENERIX.PROTOCOL")
+                       (find-symbol "OPEN-DEFTAPE" "DEFTAPE.GENERIX") nil)
+        (error "The desktop did not open DEFTAPE."))
+      :deftape-ok))
+  (format t "DEFTAPE Portastudio 3240 is open on your Generix desktop.~%"))

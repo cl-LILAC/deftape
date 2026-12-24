@@ -1,0 +1,97 @@
+;;;; Automated SBCL unit & 0 B steady-state allocation tests for DEFTAPE.
+
+(require :asdf)
+(asdf:load-asd (merge-pathnames "../deftape.asd" *load-truename*))
+(asdf:load-system "deftape/core")
+
+(defpackage #:deftape.tests
+  (:use #:cl)
+  (:local-nicknames (#:eng #:deftape.engine)
+                    (#:s #:deftape.session)))
+
+(in-package #:deftape.tests)
+
+(defun assert-true (cond fmt &rest args)
+  (unless cond
+    (error "ASSERTION FAILED: ~?" fmt args)))
+
+(defun run-all-tests ()
+  (let ((dir (format nil "/tmp/deftape-lisp-test-~d/" (get-universal-time))))
+    (unwind-protect
+         (progn
+           ;; 1. Open offline reel, verify defaults & safe hardware MON=nil
+           (let ((reel (s:open-reel :directory dir :pipewire nil :name "unit-test-reel")))
+             (unwind-protect
+                  (progn
+                    (assert-true (not (s:track-state-mon-p (svref (s:session-tracks reel) 0)))
+                                 "Hardware track 0 software MON must be off by default")
+                    (assert-true (s:track-state-stereo-head-p (svref (s:session-tracks reel) 0))
+                                 "Track 0-1 should default to stereo-linked")
+                    (assert-true (plusp (s:visible-strip-count reel))
+                                 "Active layer must have visible strips")
+
+                    ;; 2. Track controls, stereo-link toggle, new take, memos
+                    (s:set-track-gain reel 2 0.50f0)
+                    (s:set-track-pan reel 2 -0.4f0)
+                    (s:toggle-track-armed reel 4)
+                    (s:toggle-stereo-link reel 2)
+                    (assert-true (s:track-state-stereo-head-p (svref (s:session-tracks reel) 2))
+                                 "Track 2 should now be stereo-linked")
+                    (let ((tk2 (s:create-new-take reel)))
+                      (assert-true (= (s:take-entry-id tk2) 2) "Take 2 should be id 2")
+                      (s:toggle-star-take reel)
+                      (assert-true (s:take-entry-starred-p tk2) "Take 2 should be starred"))
+
+                    ;; Jump to hidden channel 21 (ADAT 1)
+                    (s:jump-to-channel reel 21)
+                    (assert-true (eq (s:session-layer reel) :b3) "Jump to ch 21 should select :b3")
+                    (assert-true (s:channel-visible-p reel 21) "Ch 21 should now be visible")
+
+                    ;; 3. Steady-state idle 0 B allocation gate on poll-telemetry & frames-to-vfd-into
+                    (s:poll-telemetry reel) ; warm up first tick
+                    (let ((b0 (sb-ext:get-bytes-consed)))
+                      (dotimes (k 2048)
+                        (s:poll-telemetry reel))
+                      (let ((delta (- (sb-ext:get-bytes-consed) b0)))
+                        (assert-true (zerop delta)
+                                     "poll-telemetry allocated ~d bytes across 2048 idle polls (expected 0 B)"
+                                     delta)
+                        (format t "[PASS] 0 B idle allocation gate (2048 poll-telemetry calls = 0 B)~%")))
+
+                    (let ((buf (make-string 10 :initial-element #\0)))
+                      (s:frames-to-vfd-into 480000 48000 buf)
+                      (assert-true (string= buf "00:00:10.0") "VFD format mismatch: ~a" buf)
+                      (let ((b0 (sb-ext:get-bytes-consed)))
+                        (dotimes (k 4096)
+                          (s:frames-to-vfd-into 1234567 48000 buf))
+                        (let ((delta (- (sb-ext:get-bytes-consed) b0)))
+                          (assert-true (zerop delta)
+                                       "frames-to-vfd-into allocated ~d bytes (expected 0 B)" delta)
+                          (format t "[PASS] 0 B VFD counter formatting (4096 calls = 0 B)~%"))))
+
+                    (s:save-reel reel))
+               (s:close-reel reel)))
+
+           ;; 4. Reload reel.lisp from disk and verify exact S-expression roundtrip
+           (let ((reloaded (s:open-reel :directory dir :pipewire nil)))
+             (unwind-protect
+                  (progn
+                    (assert-true (string= (s:session-reel-name reloaded) "unit-test-reel")
+                                 "Reel name roundtrip failed")
+                    (assert-true (= (s:session-active-take-id reloaded) 2)
+                                 "Active take roundtrip failed")
+                    (assert-true (= (length (s:session-takes reloaded)) 2)
+                                 "Take list roundtrip failed")
+                    (assert-true (s:take-entry-starred-p (s:active-take reloaded))
+                                 "Starred take roundtrip failed")
+                    (assert-true (s:track-state-stereo-head-p (svref (s:session-tracks reloaded) 2))
+                                 "Stereo-link roundtrip failed")
+                    (assert-true (< (abs (- (s:track-state-gain (svref (s:session-tracks reloaded) 2)) 0.50f0)) 0.001f0)
+                                 "Track gain roundtrip failed")
+                    (format t "[PASS] S-expression reel.lisp save & reload roundtrip~%"))
+               (s:close-reel reloaded))))
+      (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir)
+                                  :validate t :if-does-not-exist :ignore)))
+  (format t "[PASS] All DEFTAPE Lisp core tests green!~%"))
+
+(run-all-tests)

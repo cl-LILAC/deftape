@@ -1,0 +1,805 @@
+;;;; DEFTAPE S-expression reel session model, 36-channel Portastudio state & persistence.
+
+(in-package #:deftape.session)
+
+(defparameter *default-track-names*
+  #("Eurorack Main" "Eurorack R" "Kick / Trig" "Acid Bass"
+    "West Pluck" "Mod Perc" "Clouds Verb" "Clouds R"
+    "Analog 09" "Analog 10" "Analog 11" "Analog 12"
+    "Analog 13" "Analog 14" "Analog 15" "Analog 16"
+    "ADAT 01" "ADAT 02" "ADAT 03" "ADAT 04"
+    "ADAT 05" "ADAT 06" "ADAT 07" "ADAT 08"
+    "ADAT 09" "ADAT 10" "ADAT 11" "ADAT 12"
+    "ADAT 13" "ADAT 14" "ADAT 15" "ADAT 16"
+    "PW App 1" "PW App 2" "PW App 3" "Loopback"))
+
+(defstruct track-state
+  (index 0 :type fixnum)
+  (name "" :type string)
+  (source-label "Unpatched" :type string)
+  (source-kind 0 :type fixnum)
+  (source-node-id 0 :type (unsigned-byte 32))
+  (source-port-id 0 :type (unsigned-byte 32))
+  (patched-p nil :type boolean)
+  (armed-p nil :type boolean)
+  (mon-p nil :type boolean)
+  (mute-p nil :type boolean)
+  (solo-p nil :type boolean)
+  (stereo-head-p nil :type boolean)
+  (gain 0.75f0 :type single-float)
+  (trim 0.50f0 :type single-float)
+  (pan 0.0f0 :type single-float)
+  ;; Live telemetry (updated in place without allocating)
+  (peak 0.0f0 :type single-float)
+  (peak-hold 0.0f0 :type single-float)
+  (clipped-p nil :type boolean)
+  ;; Pre-cached strings for 0 B steady-state UI paint
+  (num-text "01" :type string)
+  (stereo-num-text "01-02" :type string)
+  (db-text "0.0 dB" :type string))
+
+(defstruct take-entry
+  (id 1 :type fixnum)
+  (label "Take 1" :type string)
+  (starred-p nil :type boolean)
+  (dir-name "take-001" :type string))
+
+(defstruct pw-source
+  (node-id 0 :type (unsigned-byte 32))
+  (port-id 0 :type (unsigned-byte 32))
+  (kind 0 :type fixnum)
+  (label "" :type string)
+  (port-name "" :type string))
+
+(defstruct pw-sink
+  (node-id 0 :type (unsigned-byte 32))
+  (label "" :type string))
+
+(defstruct (reel-session (:conc-name session-))
+  (root-dir nil)
+  (reel-name "default-reel" :type string)
+  (engine nil)
+  (tracks (make-array eng:+max-tracks+) :type simple-vector)
+  (takes nil :type list)
+  (active-take-id 1 :type fixnum)
+  (layer :active :type keyword)
+  (density :wide :type keyword)
+  (skin :slate :type keyword)
+  (master-gain 0.80f0 :type single-float)
+  (master-dim-p nil :type boolean)
+  (master-mono-p nil :type boolean)
+  (master-peak-l 0.0f0 :type single-float)
+  (master-peak-r 0.0f0 :type single-float)
+  (memo-1 0 :type (unsigned-byte 64))
+  (memo-2 0 :type (unsigned-byte 64))
+  (reel-angle 0.0f0 :type single-float)
+  (flash-track -1 :type fixnum)
+  (flash-until 0 :type integer)
+  (pw-sources nil :type list)
+  (pw-sinks nil :type list)
+  (sink-index 0 :type fixnum)
+  ;; Cached UI strings & dirty trackers (0 B steady-state idle)
+  (last-vfd-tenths -1 :type fixnum)
+  (vfd-text (make-string 10 :initial-element #\0) :type string)
+  (last-armed-count -1 :type fixnum)
+  (armed-text "0 ARMED" :type string)
+  (last-active-count -1 :type fixnum)
+  (active-layer-text "ACTIVE (0)" :type string)
+  (rate-text "IDLE · 0.00 MB/s" :type string)
+  (last-rec-state -1 :type fixnum)
+  (last-play-state -1 :type fixnum)
+  (last-mbps-cents -1 :type fixnum)
+  (last-catalog-gen 0 :type fixnum)
+  (master-db-text "+2.4 dB" :type string)
+  (status-line "Initializing..." :type string)
+  (sink-line "Output: Default" :type string)
+  (toast-text "" :type string)
+  (toast-until 0 :type integer)
+  ;; Reusable visible-strip index buffer (0 B per paint)
+  (vis-indices (make-array eng:+max-tracks+ :element-type 'fixnum :initial-element 0)
+               :type (simple-array fixnum (*)))
+  (vis-count 0 :type fixnum))
+
+;;; ---------------------------------------------------------------------------
+;;; Formatting Helpers (Cached / Zero-Alloc on Steady-State)
+;;; ---------------------------------------------------------------------------
+
+(defun gain-to-db-string (gain)
+  "Format fader GAIN [0..1] (0.75 = 0.0 dB) into a short dB string."
+  (if (<= gain 0.01f0)
+      "-inf dB"
+      (let ((db (* (- gain 0.75f0) 48.0f0)))
+        (format nil "~:[~;+~]~,1f dB" (>= db 0.0f0) db))))
+
+(defun frames-to-vfd-into (frames sample-rate buf)
+  "Write HH:MM:SS.T into pre-allocated 10-char string BUF without allocating."
+  (declare (type (unsigned-byte 64) frames)
+           (type fixnum sample-rate)
+           (type simple-string buf))
+  (let* ((sr (max 1 sample-rate))
+         (tenths (floor (* frames 10) sr))
+         (t-dig (mod tenths 10))
+         (total-sec (floor tenths 10))
+         (sec (mod total-sec 60))
+         (total-min (floor total-sec 60))
+         (min (mod total-min 60))
+         (hr (mod (floor total-min 60) 100)))
+    (setf (schar buf 0) (code-char (+ 48 (floor hr 10)))
+          (schar buf 1) (code-char (+ 48 (mod hr 10)))
+          (schar buf 2) #\:
+          (schar buf 3) (code-char (+ 48 (floor min 10)))
+          (schar buf 4) (code-char (+ 48 (mod min 10)))
+          (schar buf 5) #\:
+          (schar buf 6) (code-char (+ 48 (floor sec 10)))
+          (schar buf 7) (code-char (+ 48 (mod sec 10)))
+          (schar buf 8) #\.
+          (schar buf 9) (code-char (+ 48 t-dig)))
+    buf))
+
+(defun set-toast (sess text &optional (duration-sec 2.5))
+  "Show a temporary status toast on SESS."
+  (setf (session-toast-text sess) text
+        (session-toast-until sess)
+        (+ (get-internal-real-time)
+           (round (* duration-sec internal-time-units-per-second))))
+  text)
+
+(defun refresh-cached-counts (sess)
+  "Recompute visible-strip buffer and cached count strings when topology changes."
+  (let ((tracks (session-tracks sess))
+        (vis (session-vis-indices sess))
+        (vcount 0)
+        (armed 0)
+        (active 0)
+        (layer (session-layer sess))
+        (compact (eq (session-density sess) :compact)))
+    (dotimes (i eng:+max-tracks+)
+      (let* ((tr (svref tracks i))
+             (is-r (and (> i 0) (track-state-stereo-head-p (svref tracks (1- i))))))
+        (when (or (track-state-patched-p tr) (track-state-armed-p tr))
+          (incf active))
+        (when (and (not is-r) (track-state-armed-p tr))
+          (incf armed (if (track-state-stereo-head-p tr) 2 1)))))
+    (flet ((push-idx (i)
+             (when (< vcount eng:+max-tracks+)
+               (setf (aref vis vcount) i)
+               (incf vcount))))
+      (if (eq layer :active)
+          (progn
+            (dotimes (i eng:+max-tracks+)
+              (let ((is-r (and (> i 0) (track-state-stereo-head-p (svref tracks (1- i))))))
+                (unless is-r
+                  (let* ((tr (svref tracks i))
+                         (mate (and (track-state-stereo-head-p tr)
+                                    (< (1+ i) eng:+max-tracks+)
+                                    (svref tracks (1+ i)))))
+                    (when (or (track-state-patched-p tr)
+                              (track-state-armed-p tr)
+                              (and mate (or (track-state-patched-p mate)
+                                            (track-state-armed-p mate))))
+                      (push-idx i))))))
+            (when (zerop vcount)
+              (dotimes (i 8) (push-idx i))))
+          (multiple-value-bind (start end)
+              (case layer
+                (:b1 (values 0 (if compact 16 8)))
+                (:b2 (values 8 16))
+                (:b3 (values 16 (if compact 32 24)))
+                (:b4 (values 24 32))
+                (:pw (values 32 36))
+                (otherwise (values 0 8)))
+            (loop for i from start below end
+                  for is-r = (and (> i 0) (track-state-stereo-head-p (svref tracks (1- i))))
+                  unless is-r do (push-idx i)))))
+    (setf (session-vis-count sess) vcount)
+    (when (/= armed (session-last-armed-count sess))
+      (setf (session-last-armed-count sess) armed
+            (session-armed-text sess) (format nil "~d CH ARMED" armed)))
+    (when (/= active (session-last-active-count sess))
+      (setf (session-last-active-count sess) active
+            (session-active-layer-text sess) (format nil "ACTIVE (~d)" active)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Track / Engine Synchronization
+;;; ---------------------------------------------------------------------------
+
+(defun push-track-to-engine (sess idx)
+  "Sync Lisp track IDX parameters down to the C RT engine atomics."
+  (let ((e (session-engine sess))
+        (tr (svref (session-tracks sess) idx)))
+    (when e
+      (eng:engine-set-track-gain e idx (track-state-gain tr))
+      (eng:engine-set-track-trim e idx (track-state-trim tr))
+      (eng:engine-set-track-pan e idx (track-state-pan tr))
+      (eng:engine-set-track-armed e idx (track-state-armed-p tr))
+      (eng:engine-set-track-monitor e idx (track-state-mon-p tr))
+      (eng:engine-set-track-mute e idx (track-state-mute-p tr))
+      (eng:engine-set-track-solo e idx (track-state-solo-p tr))
+      (eng:engine-set-track-stereo-head e idx (track-state-stereo-head-p tr)))))
+
+(defun sync-all-to-engine (sess)
+  "Sync all track and master parameters from SESS to its native C engine."
+  (let ((e (session-engine sess)))
+    (when e
+      (dotimes (i eng:+max-tracks+)
+        (push-track-to-engine sess i))
+      (eng:engine-set-master-gain e (session-master-gain sess))
+      (eng:engine-set-master-dim e (session-master-dim-p sess))
+      (eng:engine-set-master-mono e (session-master-mono-p sess)))))
+
+(defun refresh-pw-catalog (sess)
+  "Refresh cached PipeWire sources, sinks, track source labels, and status line."
+  (let ((e (session-engine sess)))
+    (when e
+      (setf (session-pw-sources sess)
+            (loop for p in (eng:engine-list-pw-sources e)
+                  collect (make-pw-source :node-id (getf p :node-id)
+                                          :port-id (getf p :port-id)
+                                          :kind (getf p :kind)
+                                          :label (getf p :label)
+                                          :port-name (getf p :port-name)))
+            (session-pw-sinks sess)
+            (loop for p in (eng:engine-list-pw-sinks e)
+                  collect (make-pw-sink :node-id (getf p :node-id)
+                                        :label (getf p :label)))
+            (session-status-line sess) (eng:engine-status-text e)
+            (session-sink-line sess) (format nil "OUT: ~a" (eng:engine-active-sink-label e)))
+      (let ((tsrcs (eng:engine-all-track-sources e)))
+        (dotimes (i eng:+max-tracks+)
+          (let ((tr (svref (session-tracks sess) i))
+                (entry (svref tsrcs i)))
+            (setf (track-state-source-kind tr) (car entry)
+                  (track-state-source-label tr) (cdr entry))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; S-Expression reel.lisp Persistence
+;;; ---------------------------------------------------------------------------
+
+(defun reel-file-path (root-dir)
+  (merge-pathnames "reel.lisp" (uiop:ensure-directory-pathname root-dir)))
+
+(defun take-directory (sess take)
+  (merge-pathnames (format nil "takes/~a/" (take-entry-dir-name take))
+                   (uiop:ensure-directory-pathname (session-root-dir sess))))
+
+(defun active-take (sess)
+  "Return the active TAKE-ENTRY in SESS."
+  (or (find (session-active-take-id sess) (session-takes sess) :key #'take-entry-id)
+      (first (session-takes sess))))
+
+(defun save-reel (sess)
+  "Persist SESS as a clean, human-readable S-expression in reel.lisp."
+  (let ((path (reel-file-path (session-root-dir sess))))
+    (ensure-directories-exist path)
+    (let ((form
+            `(:deftape-reel
+              :version 1
+              :name ,(session-reel-name sess)
+              :active-take ,(session-active-take-id sess)
+              :layer ,(session-layer sess)
+              :density ,(session-density sess)
+              :skin ,(session-skin sess)
+              :master-gain ,(session-master-gain sess)
+              :master-dim ,(session-master-dim-p sess)
+              :master-mono ,(session-master-mono-p sess)
+              :memo-1 ,(session-memo-1 sess)
+              :memo-2 ,(session-memo-2 sess)
+              :takes ,(loop for tk in (session-takes sess)
+                            collect (list :id (take-entry-id tk)
+                                          :label (take-entry-label tk)
+                                          :starred (take-entry-starred-p tk)
+                                          :dir (take-entry-dir-name tk)))
+              :tracks ,(loop for i below eng:+max-tracks+
+                             for tr = (svref (session-tracks sess) i)
+                             collect (list :index i
+                                           :name (track-state-name tr)
+                                           :patched (track-state-patched-p tr)
+                                           :armed (track-state-armed-p tr)
+                                           :mon (track-state-mon-p tr)
+                                           :mute (track-state-mute-p tr)
+                                           :solo (track-state-solo-p tr)
+                                           :stereo-head (track-state-stereo-head-p tr)
+                                           :gain (track-state-gain tr)
+                                           :trim (track-state-trim tr)
+                                           :pan (track-state-pan tr))))))
+      (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create)
+        (with-standard-io-syntax
+          (let ((*print-readably* nil)
+                (*print-pretty* t)
+                (*print-case* :downcase))
+            (format out ";;;; DEFTAPE Reel Session (S-expression format)~%")
+            (prin1 form out)
+            (terpri out)))))
+    path))
+
+(defun load-reel-into (sess path)
+  "Load a saved reel.lisp file into SESS if present."
+  (when (probe-file path)
+    (let ((data (with-standard-io-syntax
+                  (let ((*read-eval* nil))
+                    (with-open-file (in path :direction :input)
+                      (read in nil nil))))))
+      (when (and (consp data) (eq (car data) :deftape-reel))
+        (let ((pl (cdr data)))
+          (when (stringp (getf pl :name))
+            (setf (session-reel-name sess) (getf pl :name)))
+          (when (integerp (getf pl :active-take))
+            (setf (session-active-take-id sess) (getf pl :active-take)))
+          (when (member (getf pl :layer) '(:active :b1 :b2 :b3 :b4 :pw))
+            (setf (session-layer sess) (getf pl :layer)))
+          (when (member (getf pl :density) '(:wide :compact))
+            (setf (session-density sess) (getf pl :density)))
+          (when (member (getf pl :skin) '(:slate :motif))
+            (setf (session-skin sess) (getf pl :skin)))
+          (when (numberp (getf pl :master-gain))
+            (setf (session-master-gain sess) (coerce (getf pl :master-gain) 'single-float)
+                  (session-master-db-text sess) (gain-to-db-string (session-master-gain sess))))
+          (setf (session-master-dim-p sess) (not (null (getf pl :master-dim)))
+                (session-master-mono-p sess) (not (null (getf pl :master-mono))))
+          (when (integerp (getf pl :memo-1))
+            (setf (session-memo-1 sess) (max 0 (getf pl :memo-1))))
+          (when (integerp (getf pl :memo-2))
+            (setf (session-memo-2 sess) (max 0 (getf pl :memo-2))))
+          (let ((takes (getf pl :takes)))
+            (when (and (listp takes) (plusp (length takes)))
+              (setf (session-takes sess)
+                    (loop for tk in takes
+                          collect (make-take-entry
+                                   :id (or (getf tk :id) 1)
+                                   :label (or (getf tk :label) "Take 1")
+                                   :starred-p (not (null (getf tk :starred)))
+                                   :dir-name (or (getf tk :dir) "take-001"))))))
+          (dolist (tp (getf pl :tracks))
+            (let ((idx (getf tp :index)))
+              (when (and (integerp idx) (<= 0 idx (1- eng:+max-tracks+)))
+                (let ((tr (svref (session-tracks sess) idx)))
+                  (when (stringp (getf tp :name))
+                    (setf (track-state-name tr) (getf tp :name)))
+                  (setf (track-state-patched-p tr) (not (null (getf tp :patched)))
+                        (track-state-armed-p tr) (not (null (getf tp :armed)))
+                        (track-state-mon-p tr) (not (null (getf tp :mon)))
+                        (track-state-mute-p tr) (not (null (getf tp :mute)))
+                        (track-state-solo-p tr) (not (null (getf tp :solo)))
+                        (track-state-stereo-head-p tr) (not (null (getf tp :stereo-head))))
+                  (when (numberp (getf tp :gain))
+                    (setf (track-state-gain tr) (coerce (getf tp :gain) 'single-float)
+                          (track-state-db-text tr) (gain-to-db-string (track-state-gain tr))))
+                  (when (numberp (getf tp :trim))
+                    (setf (track-state-trim tr) (coerce (getf tp :trim) 'single-float)))
+                  (when (numberp (getf tp :pan))
+                    (setf (track-state-pan tr) (coerce (getf tp :pan) 'single-float))))))))))))
+
+(defun default-reel-directory ()
+  (let ((env (sb-ext:posix-getenv "DEFTAPE_DATA")))
+    (if (and env (plusp (length env)))
+        (uiop:ensure-directory-pathname env)
+        (merge-pathnames "deftape/default-reel/" (uiop:xdg-data-home)))))
+
+(defun open-reel (&key directory (pipewire t) (name "default-reel"))
+  "Create or load a DEFTAPE reel session and start its C RT engine."
+  (let* ((dir (uiop:ensure-directory-pathname (or directory (default-reel-directory))))
+         (sess (make-reel-session :root-dir dir :reel-name name)))
+    ;; Initialize 36 track structs with sensible Eurorack + 16Rig defaults
+    (dotimes (i eng:+max-tracks+)
+      (setf (svref (session-tracks sess) i)
+            (make-track-state
+             :index i
+             :name (aref *default-track-names* i)
+             :patched-p (or (< i 8) (= i 32) (= i 33))
+             :armed-p (< i 4)
+             :mon-p nil ; Safe default: hardware MON off
+             :stereo-head-p (or (= i 0) (= i 6) (= i 32))
+             :gain 0.75f0
+             :trim 0.50f0
+             :pan 0.0f0
+             :num-text (format nil "~2,'0d" (1+ i))
+             :stereo-num-text (format nil "~2,'0d-~2,'0d" (1+ i) (+ i 2))
+             :db-text "0.0 dB")))
+    (setf (session-takes sess)
+          (list (make-take-entry :id 1 :label "Take 1" :starred-p nil :dir-name "take-001")))
+    (setf (session-active-take-id sess) 1)
+
+    (load-reel-into sess (reel-file-path dir))
+    (setf (session-engine sess) (eng:engine-create :pipewire pipewire))
+    (refresh-pw-catalog sess)
+    (sync-all-to-engine sess)
+    (let ((tk-dir (take-directory sess (active-take sess))))
+      (ensure-directories-exist tk-dir)
+      (eng:engine-set-take-dir (session-engine sess) tk-dir))
+    (refresh-cached-counts sess)
+    sess))
+
+(defun close-reel (sess)
+  "Save reel.lisp and cleanly shut down the native C engine."
+  (when sess
+    (ignore-errors (save-reel sess))
+    (when (session-engine sess)
+      (eng:engine-destroy (session-engine sess))
+      (setf (session-engine sess) nil))))
+
+;;; ---------------------------------------------------------------------------
+;;; Live Telemetry Polling (Zero Allocation in Steady-State Idle)
+;;; ---------------------------------------------------------------------------
+
+(defun poll-telemetry (sess)
+  "Pull atomic peak/clip/position telemetry from C engine. Returns T if visual state changed."
+  (let ((e (session-engine sess)))
+    (unless e (return-from poll-telemetry nil))
+    (let* ((tracks (session-tracks sess))
+           (cgen (eng:engine-catalog-gen e))
+           (playing (eng:engine-playing-p e))
+           (recording (eng:engine-recording-p e))
+           (pos (eng:engine-position-frames e))
+           (sr (max 1 (eng:engine-sample-rate e)))
+           (tenths (floor (* pos 10) sr))
+           (changed nil))
+      (when (/= cgen (session-last-catalog-gen sess))
+        (setf (session-last-catalog-gen sess) cgen)
+        (refresh-pw-catalog sess)
+        (refresh-cached-counts sess)
+        (setf changed t))
+      (when (/= tenths (session-last-vfd-tenths sess))
+        (setf (session-last-vfd-tenths sess) tenths)
+        (frames-to-vfd-into pos sr (session-vfd-text sess))
+        (setf changed t))
+      (when (or playing recording)
+        (incf (session-reel-angle sess) (if recording 0.08f0 0.06f0))
+        (when (> (session-reel-angle sess) 6.283185f0)
+          (decf (session-reel-angle sess) 6.283185f0))
+        (setf changed t))
+      (let* ((pflag (if playing 1 0))
+             (rflag (if recording 1 0))
+             (mbps-c (if recording (round (* (eng:engine-disk-write-mbps e) 100.0d0)) 0)))
+        (when (or (/= pflag (session-last-play-state sess))
+                  (/= rflag (session-last-rec-state sess))
+                  (/= mbps-c (session-last-mbps-cents sess)))
+          (setf (session-last-play-state sess) pflag
+                (session-last-rec-state sess) rflag
+                (session-last-mbps-cents sess) mbps-c
+                (session-rate-text sess)
+                (cond
+                  (recording (format nil "REC DISK ~,2f MB/s" (/ mbps-c 100.0f0)))
+                  (playing "PLAY · 0 xruns")
+                  (t "STOP · 0 B idle")))
+          (setf changed t)))
+      (dotimes (i eng:+max-tracks+)
+        (let* ((tr (svref tracks i))
+               (pk (eng:engine-track-peak e i))
+               (cl (eng:engine-track-clipped-p e i))
+               (old-pk (track-state-peak tr))
+               (old-hold (track-state-peak-hold tr)))
+          (when (or (> (abs (- pk old-pk)) 0.004f0)
+                    (not (eq cl (track-state-clipped-p tr))))
+            (setf (track-state-peak tr) pk
+                  (track-state-clipped-p tr) cl
+                  changed t))
+          (if (> pk old-hold)
+              (setf (track-state-peak-hold tr) pk changed t)
+              (when (> old-hold 0.005f0)
+                (setf (track-state-peak-hold tr) (max pk (- old-hold 0.015f0))
+                      changed t)))))
+      (let ((ml (eng:engine-master-peak-l e))
+            (mr (eng:engine-master-peak-r e)))
+        (when (or (> (abs (- ml (session-master-peak-l sess))) 0.004f0)
+                  (> (abs (- mr (session-master-peak-r sess))) 0.004f0))
+          (setf (session-master-peak-l sess) ml
+                (session-master-peak-r sess) mr
+                changed t)))
+      (when (and (>= (session-flash-track sess) 0)
+                 (> (get-internal-real-time) (session-flash-until sess)))
+        (setf (session-flash-track sess) -1
+              changed t))
+      changed)))
+
+(defun session-moving-p (sess)
+  "Return T when SESS needs high-rate UI animation (playing, recording, flashing, or live meters)."
+  (let ((e (session-engine sess)))
+    (and e
+         (or (eng:engine-playing-p e)
+             (eng:engine-recording-p e)
+             (>= (session-flash-track sess) 0)
+             (> (session-master-peak-l sess) 0.01f0)
+             (> (session-master-peak-r sess) 0.01f0)
+             (loop for i below eng:+max-tracks+
+                   thereis (> (track-state-peak (svref (session-tracks sess) i)) 0.01f0))))))
+
+;;; ---------------------------------------------------------------------------
+;;; User Actions
+;;; ---------------------------------------------------------------------------
+
+(defun select-take (sess take-id)
+  "Switch active take reel to TAKE-ID and seek to 0."
+  (let ((tk (find take-id (session-takes sess) :key #'take-entry-id)))
+    (when tk
+      (let ((e (session-engine sess)))
+        (when e (eng:engine-stop e))
+        (setf (session-active-take-id sess) take-id)
+        (let ((dir (take-directory sess tk)))
+          (ensure-directories-exist dir)
+          (when e (eng:engine-set-take-dir e dir))))
+      (set-toast sess (format nil "Switched to ~a" (take-entry-label tk)))
+      (save-reel sess))))
+
+(defun create-new-take (sess)
+  "Create a fresh full-take slot and switch to it at 00:00:00.0."
+  (let* ((next-id (1+ (reduce #'max (session-takes sess) :key #'take-entry-id :initial-value 0)))
+         (tk (make-take-entry :id next-id
+                              :label (format nil "Take ~d" next-id)
+                              :starred-p nil
+                              :dir-name (format nil "take-~3,'0d" next-id))))
+    (setf (session-takes sess) (append (session-takes sess) (list tk)))
+    (select-take sess next-id)
+    (set-toast sess (format nil "Created ~a (rewound to 00:00:00.0)" (take-entry-label tk)))
+    tk))
+
+(defun toggle-star-take (sess)
+  "Star or unstar the active take."
+  (let ((tk (active-take sess)))
+    (when tk
+      (setf (take-entry-starred-p tk) (not (take-entry-starred-p tk)))
+      (save-reel sess))))
+
+(defun toggle-play (sess)
+  "Toggle playback; stopping while recording also commits the take."
+  (let ((e (session-engine sess)))
+    (when e
+      (if (eng:engine-playing-p e)
+          (eng:engine-stop e)
+          (eng:engine-play e)))))
+
+(defun stop-transport (sess)
+  "Stop playback and recording."
+  (let ((e (session-engine sess)))
+    (when e (eng:engine-stop e))))
+
+(defun toggle-record (sess)
+  "Toggle recording on all armed tracks."
+  (let ((e (session-engine sess)))
+    (when e
+      (if (eng:engine-recording-p e)
+          (progn
+            (eng:engine-record-stop e)
+            (set-toast sess "Punch-out: take WAVs updated"))
+          (progn
+            (when (zerop (armed-channel-count sess))
+              (setf (track-state-armed-p (svref (session-tracks sess) 0)) t
+                    (track-state-patched-p (svref (session-tracks sess) 0)) t)
+              (push-track-to-engine sess 0)
+              (refresh-cached-counts sess))
+            (eng:engine-record-start e)
+            (set-toast sess (format nil "Recording ~d ch -> ~a"
+                                    (armed-channel-count sess)
+                                    (take-entry-dir-name (active-take sess)))))))))
+
+(defun return-to-zero (sess)
+  "Seek tape counter to 00:00:00.0."
+  (let ((e (session-engine sess)))
+    (when e (eng:engine-seek e 0))
+    (set-toast sess "RTZ -> 00:00:00.0")))
+
+(defun rewind-jump (sess &optional (seconds 5))
+  "Rewind transport by SECONDS."
+  (let ((e (session-engine sess)))
+    (when e
+      (let* ((sr (eng:engine-sample-rate e))
+             (pos (eng:engine-position-frames e))
+             (delta (* seconds sr)))
+        (eng:engine-seek e (if (> pos delta) (- pos delta) 0))))))
+
+(defun store-memo (sess slot)
+  "Store current tape frame into MEMO 1 or MEMO 2."
+  (let ((e (session-engine sess)))
+    (when e
+      (let ((pos (eng:engine-position-frames e)))
+        (if (= slot 1)
+            (setf (session-memo-1 sess) pos)
+            (setf (session-memo-2 sess) pos))
+        (set-toast sess (format nil "Stored MEMO ~d" slot))
+        (save-reel sess)))))
+
+(defun goto-memo (sess slot)
+  "Locate transport to MEMO 1 or MEMO 2."
+  (let ((e (session-engine sess)))
+    (when e
+      (let ((pos (if (= slot 1) (session-memo-1 sess) (session-memo-2 sess))))
+        (eng:engine-seek e pos)
+        (set-toast sess (format nil "Located to MEMO ~d" slot))))))
+
+(defun set-track-gain (sess idx val)
+  (let* ((v (max 0.0f0 (min 1.0f0 (coerce val 'single-float))))
+         (tr (svref (session-tracks sess) idx)))
+    (setf (track-state-gain tr) v
+          (track-state-db-text tr) (gain-to-db-string v))
+    (push-track-to-engine sess idx)))
+
+(defun set-track-trim (sess idx val)
+  (let* ((v (max 0.0f0 (min 1.0f0 (coerce val 'single-float))))
+         (tr (svref (session-tracks sess) idx)))
+    (setf (track-state-trim tr) v)
+    (push-track-to-engine sess idx)))
+
+(defun set-track-pan (sess idx val)
+  (let* ((v (max -1.0f0 (min 1.0f0 (coerce val 'single-float))))
+         (tr (svref (session-tracks sess) idx)))
+    (setf (track-state-pan tr) v)
+    (push-track-to-engine sess idx)))
+
+(defun toggle-track-armed (sess idx)
+  (let ((tr (svref (session-tracks sess) idx)))
+    (setf (track-state-armed-p tr) (not (track-state-armed-p tr)))
+    (when (track-state-armed-p tr)
+      (setf (track-state-patched-p tr) t))
+    (push-track-to-engine sess idx)
+    (refresh-cached-counts sess)))
+
+(defun toggle-track-monitor (sess idx)
+  (let ((tr (svref (session-tracks sess) idx)))
+    (setf (track-state-mon-p tr) (not (track-state-mon-p tr)))
+    (push-track-to-engine sess idx)))
+
+(defun toggle-track-mute (sess idx)
+  (let ((tr (svref (session-tracks sess) idx)))
+    (setf (track-state-mute-p tr) (not (track-state-mute-p tr)))
+    (push-track-to-engine sess idx)))
+
+(defun toggle-track-solo (sess idx)
+  (let ((tr (svref (session-tracks sess) idx)))
+    (setf (track-state-solo-p tr) (not (track-state-solo-p tr)))
+    (push-track-to-engine sess idx)))
+
+(defun toggle-stereo-link (sess idx)
+  "Toggle stereo-link on even channel IDX (pairing IDX and IDX+1 onto one strip)."
+  (when (and (evenp idx) (< (1+ idx) eng:+max-tracks+))
+    (let ((tr (svref (session-tracks sess) idx))
+          (mate (svref (session-tracks sess) (1+ idx))))
+      (setf (track-state-stereo-head-p tr) (not (track-state-stereo-head-p tr)))
+      (when (track-state-stereo-head-p tr)
+        (setf (track-state-patched-p mate) (track-state-patched-p tr)))
+      (push-track-to-engine sess idx)
+      (refresh-cached-counts sess)
+      (set-toast sess (if (track-state-stereo-head-p tr)
+                          (format nil "Stereo-linked Ch ~2,'0d-~2,'0d" (1+ idx) (+ idx 2))
+                          (format nil "Unlinked Ch ~2,'0d & ~2,'0d" (1+ idx) (+ idx 2)))))))
+
+(defun cycle-track-source (sess idx)
+  "Cycle TRACK IDX through discovered live PipeWire capture sources."
+  (let ((srcs (session-pw-sources sess))
+        (tr (svref (session-tracks sess) idx))
+        (e (session-engine sess)))
+    (when (and e srcs)
+      (let* ((pos (position (track-state-source-label tr) srcs :key #'pw-source-label :test #'string=))
+             (next (nth (mod (if pos (1+ pos) 0) (length srcs)) srcs)))
+        (eng:engine-patch-track-port e idx (pw-source-node-id next) (pw-source-port-id next))
+        (setf (track-state-patched-p tr) t
+              (track-state-source-label tr) (pw-source-label next)
+              (track-state-source-kind tr) (pw-source-kind next)
+              (track-state-source-node-id tr) (pw-source-node-id next)
+              (track-state-source-port-id tr) (pw-source-port-id next))
+        (refresh-cached-counts sess)
+        (set-toast sess (format nil "Ch ~2,'0d -> ~a" (1+ idx) (pw-source-label next)))))))
+
+(defun set-master-gain (sess val)
+  (let ((v (max 0.0f0 (min 1.0f0 (coerce val 'single-float)))))
+    (setf (session-master-gain sess) v
+          (session-master-db-text sess) (gain-to-db-string v))
+    (when (session-engine sess)
+      (eng:engine-set-master-gain (session-engine sess) v))))
+
+(defun toggle-master-dim (sess)
+  (setf (session-master-dim-p sess) (not (session-master-dim-p sess)))
+  (when (session-engine sess)
+    (eng:engine-set-master-dim (session-engine sess) (session-master-dim-p sess))))
+
+(defun toggle-master-mono (sess)
+  (setf (session-master-mono-p sess) (not (session-master-mono-p sess)))
+  (when (session-engine sess)
+    (eng:engine-set-master-mono (session-engine sess) (session-master-mono-p sess))))
+
+(defun cycle-output-sink (sess)
+  "Cycle master stereo output among discovered PipeWire sinks."
+  (let ((sinks (session-pw-sinks sess))
+        (e (session-engine sess)))
+    (when (and e sinks)
+      (let* ((next-i (mod (1+ (session-sink-index sess)) (length sinks)))
+             (sink (nth next-i sinks)))
+        (setf (session-sink-index sess) next-i)
+        (eng:engine-set-output-sink e (pw-sink-node-id sink))
+        (refresh-pw-catalog sess)
+        (set-toast sess (format nil "Output -> ~a" (pw-sink-label sink)))))))
+
+(defun rescan-rig (sess)
+  "Trigger an asynchronous PipeWire rig rescan (never blocks UI thread)."
+  (let ((e (session-engine sess)))
+    (when e
+      (eng:engine-request-rescan e)
+      (set-toast sess "Rescanning PipeWire rig..."))))
+
+(defun arm-visible-tracks (sess)
+  "Arm all strips currently visible in the active layer."
+  (let ((vis (session-vis-indices sess)))
+    (dotimes (k (session-vis-count sess))
+      (let* ((idx (aref vis k))
+             (tr (svref (session-tracks sess) idx)))
+        (setf (track-state-armed-p tr) t
+              (track-state-patched-p tr) t)
+        (push-track-to-engine sess idx)))
+    (refresh-cached-counts sess)))
+
+(defun disarm-all-tracks (sess)
+  "Disarm every track and punch out of recording."
+  (when (session-engine sess)
+    (eng:engine-record-stop (session-engine sess)))
+  (dotimes (i eng:+max-tracks+)
+    (setf (track-state-armed-p (svref (session-tracks sess) i)) nil)
+    (push-track-to-engine sess i))
+  (refresh-cached-counts sess))
+
+(defun clear-all-clips (sess)
+  "Clear all clip latches in engine and session."
+  (when (session-engine sess)
+    (eng:engine-clear-all-clips (session-engine sess)))
+  (dotimes (i eng:+max-tracks+)
+    (setf (track-state-clipped-p (svref (session-tracks sess) i)) nil)))
+
+(defun jump-to-channel (sess ch-idx)
+  "Jump fader bank to CH-IDX (0..35), clear its clip latch if set, and highlight it."
+  (when (<= 0 ch-idx (1- eng:+max-tracks+))
+    (let* ((tracks (session-tracks sess))
+           (tr (svref tracks ch-idx))
+           (head (if (and (> ch-idx 0) (track-state-stereo-head-p (svref tracks (1- ch-idx))))
+                     (1- ch-idx)
+                     ch-idx)))
+      (when (track-state-clipped-p tr)
+        (when (session-engine sess)
+          (eng:engine-clear-track-clip (session-engine sess) ch-idx))
+        (setf (track-state-clipped-p tr) nil))
+      (setf (session-layer sess)
+            (cond ((< ch-idx 8) :b1)
+                  ((< ch-idx 16) :b2)
+                  ((< ch-idx 24) :b3)
+                  ((< ch-idx 32) :b4)
+                  (t :pw))
+            (session-flash-track sess) head
+            (session-flash-until sess)
+            (+ (get-internal-real-time) (round (* 0.85 internal-time-units-per-second))))
+      (refresh-cached-counts sess)
+      (set-toast sess (format nil "Jumped to Ch ~2,'0d (~a)" (1+ ch-idx) (track-state-name tr))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Queries (0 B Allocation)
+;;; ---------------------------------------------------------------------------
+
+(defun visible-strip-indices (sess) (session-vis-indices sess))
+(defun visible-strip-count (sess) (session-vis-count sess))
+
+(defun channel-visible-p (sess ch-idx)
+  "Return T if physical channel CH-IDX is currently displayed on the faders."
+  (let ((vis (session-vis-indices sess))
+        (cnt (session-vis-count sess))
+        (tracks (session-tracks sess)))
+    (dotimes (k cnt nil)
+      (let ((h (aref vis k)))
+        (when (or (= h ch-idx)
+                  (and (track-state-stereo-head-p (svref tracks h))
+                       (= (1+ h) ch-idx)))
+          (return t))))))
+
+(defun armed-channel-count (sess)
+  (let ((n 0) (tracks (session-tracks sess)))
+    (dotimes (i eng:+max-tracks+ n)
+      (let ((is-r (and (> i 0) (track-state-stereo-head-p (svref tracks (1- i))))))
+        (when (and (not is-r) (track-state-armed-p (svref tracks i)))
+          (incf n (if (track-state-stereo-head-p (svref tracks i)) 2 1)))))))
+
+(defun active-channel-count (sess)
+  (let ((n 0) (tracks (session-tracks sess)))
+    (dotimes (i eng:+max-tracks+ n)
+      (let ((tr (svref tracks i)))
+        (when (or (track-state-patched-p tr) (track-state-armed-p tr))
+          (incf n))))))
+
+(defun clip-count (sess)
+  (let ((n 0) (tracks (session-tracks sess)))
+    (dotimes (i eng:+max-tracks+ n)
+      (when (track-state-clipped-p (svref tracks i))
+        (incf n)))))
