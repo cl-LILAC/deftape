@@ -105,11 +105,12 @@
 
 (defun draw-clipped-text (c text x y max-w rgba cell-w &key (font :mono-small))
   "Draw TEXT clipped to MAX-W characters without allocating a substring."
-  (let* ((len (length text))
-         (max-chars (max 0 (floor max-w (max 5 cell-w))))
-         (end (min len max-chars)))
-    (when (> end 0)
-      (canvas-draw-text c text x y rgba :font font :start 0 :end end))))
+  (when (stringp text)
+    (let* ((len (length text))
+           (max-chars (max 0 (floor max-w (max 5 cell-w))))
+           (end (min len max-chars)))
+      (when (> end 0)
+        (canvas-draw-text c text x y rgba :font font :start 0 :end end)))))
 
 (defun paint-hw-btn (v c x y w h label active-color fg hi lo base kind &optional (a1 0) (a2 0))
   (let ((fill (or active-color base))
@@ -520,11 +521,12 @@
         (draw-clipped-text c (s:session-sink-line reel) (+ rx 5) (+ cy 30) (- rw 10) +accent-green+ cw)
         (push-hit v rx (+ cy 26) rw 22 :cycle-sink)
 
-        ;; Engine status + RESCAN button
+        ;; Engine status + RESCAN / RESTART buttons
         (canvas-fill-bevel-rect c rx (+ cy 52) rw 36 +slate-well+ #x3B4656FF #x080B0FFF :bevel 1 :sunken-p t)
         (draw-clipped-text c (s:session-status-line reel) (+ rx 5) (+ cy 56) (- rw 10) +slate-ink+ cw)
         (draw-clipped-text c (s:session-rate-text reel) (+ rx 5) (+ cy 71) (- rw 10) +vfd-cyan+ cw)
-        (paint-hw-btn v c rx (+ cy 92) rw 20 "RESCAN PIPEWIRE RIG" nil ink hi lo btn-base :rescan)))))
+        (paint-hw-btn v c rx (+ cy 92) bw 20 "RESCAN RIG" nil ink hi lo btn-base :rescan)
+        (paint-hw-btn v c (+ rx bw 4) (+ cy 92) (- rw bw 4) 20 "RESTART ENG" nil ink hi lo btn-base :restart-eng)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Retained UI Protocol Implementation
@@ -735,7 +737,8 @@
                   (:master-dim (s:toggle-master-dim reel))
                   (:master-mono (s:toggle-master-mono reel))
                   (:cycle-sink (s:cycle-output-sink reel))
-                  (:rescan (s:rescan-rig reel)))
+                  (:rescan (s:rescan-rig reel))
+                  (:restart-eng (s:restart-engine reel)))
                 (ui-invalidate v)))))))
       (:move
        (when (view-drag-kind v)
@@ -750,25 +753,28 @@
 (defmethod win:app-handle-key ((app deftape-app) window engine kc ks mods state)
   (declare (ignorable window engine kc))
   (let ((v (app-view app)))
-    (if (and (= state 1) (not (logtest #x4c mods)))
+    (if (and (= state 1) (integerp ks) (not (logtest #x4c mods)))
         (let ((reel (view-reel v))
               (handled t))
-          (cond
-            ((= ks 32) (s:toggle-play reel))
-            ((or (= ks (char-code #\r)) (= ks (char-code #\R))) (s:toggle-record reel))
-            ((= ks (char-code #\0)) (s:return-to-zero reel))
-            ((<= (char-code #\1) ks (char-code #\6))
-             (setf (s:session-layer reel)
-                   (nth (- ks (char-code #\1)) '(:active :b1 :b2 :b3 :b4 :pw)))
-             (s:refresh-cached-counts reel))
-            ((or (= ks (char-code #\d)) (= ks (char-code #\D)))
-             (setf (s:session-density reel)
-                   (if (eq (s:session-density reel) :wide) :compact :wide))
-             (s:refresh-cached-counts reel))
-            ((or (= ks (char-code #\m)) (= ks (char-code #\M)))
-             (setf (s:session-skin reel)
-                   (if (eq (s:session-skin reel) :slate) :motif :slate)))
-            (t (setf handled nil)))
+          (handler-case
+              (cond
+                ((= ks 32) (s:toggle-play reel))
+                ((or (= ks (char-code #\r)) (= ks (char-code #\R))) (s:toggle-record reel))
+                ((= ks (char-code #\0)) (s:return-to-zero reel))
+                ((<= (char-code #\1) ks (char-code #\6))
+                 (setf (s:session-layer reel)
+                       (nth (- ks (char-code #\1)) '(:active :b1 :b2 :b3 :b4 :pw)))
+                 (s:refresh-cached-counts reel))
+                ((or (= ks (char-code #\d)) (= ks (char-code #\D)))
+                 (setf (s:session-density reel)
+                       (if (eq (s:session-density reel) :wide) :compact :wide))
+                 (s:refresh-cached-counts reel))
+                ((or (= ks (char-code #\m)) (= ks (char-code #\M)))
+                 (setf (s:session-skin reel)
+                       (if (eq (s:session-skin reel) :slate) :motif :slate)))
+                (t (setf handled nil)))
+            (error (e)
+              (s::set-toast reel (format nil "Key err: ~a" e))))
           (if handled
               (progn (ui-invalidate v) t)
               (call-next-method)))
@@ -809,14 +815,16 @@
 
 (defun moving-p (session)
   "Return T when DEFTAPE requires high-rate repainting (playing/recording/metering)."
-  (let ((v (live-view session)))
-    (and v (s:session-moving-p (view-reel v)))))
+  (ignore-errors
+    (let ((v (live-view session)))
+      (and v (s:session-moving-p (view-reel v))))))
 
 (defun poll (session)
   "Session poller: pull atomic telemetry from C engine and repaint only on change."
-  (let ((v (live-view session)))
-    (when (and v (s:poll-telemetry (view-reel v)))
-      (ui-invalidate v))))
+  (ignore-errors
+    (let ((v (live-view session)))
+      (when (and v (s:poll-telemetry (view-reel v)))
+        (ui-invalidate v)))))
 
 (define-command open-deftape ((object presentation-object)) ()
   "Open the DEFTAPE Portastudio 3240 workstation."

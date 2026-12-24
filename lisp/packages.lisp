@@ -14,6 +14,8 @@
    #:load-engine-library
    #:engine-create
    #:engine-destroy
+   #:engine-restart
+   #:engine-daemon-pid
    #:engine-pipewire-connected-p
    #:engine-wait-ready
    #:engine-catalog-gen
@@ -167,6 +169,7 @@
    #:toggle-master-mono
    #:cycle-output-sink
    #:rescan-rig
+   #:restart-engine
    #:arm-visible-tracks
    #:disarm-all-tracks
    #:clear-all-clips

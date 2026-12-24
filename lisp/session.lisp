@@ -714,6 +714,20 @@
       (eng:engine-request-rescan e)
       (set-toast sess "Rescanning PipeWire rig..."))))
 
+(defun restart-engine (sess)
+  "Bounce the out-of-process deftape-engined service and re-sync session state."
+  (let ((old (session-engine sess)))
+    (setf (session-engine sess) (eng:engine-restart old)
+          (session-last-catalog-gen sess) -1)
+    (sync-all-to-engine sess)
+    (let ((tk-dir (take-directory sess (active-take sess))))
+      (ensure-directories-exist tk-dir)
+      (eng:engine-set-take-dir (session-engine sess) tk-dir))
+    (refresh-pw-catalog sess)
+    (refresh-cached-counts sess)
+    (set-toast sess (format nil "Restarted deftape-engined (PID ~d)"
+                            (eng:engine-daemon-pid (session-engine sess))))))
+
 (defun arm-visible-tracks (sess)
   "Arm all strips currently visible in the active layer."
   (let ((vis (session-vis-indices sess)))

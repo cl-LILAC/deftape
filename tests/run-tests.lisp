@@ -89,7 +89,32 @@
                     (assert-true (< (abs (- (s:track-state-gain (svref (s:session-tracks reloaded) 2)) 0.50f0)) 0.001f0)
                                  "Track gain roundtrip failed")
                     (format t "[PASS] S-expression reel.lisp save & reload roundtrip~%"))
-               (s:close-reel reloaded))))
+               (s:close-reel reloaded)))
+
+           ;; 5. Shared service auto-start, attach-if-running, and clean restart proof
+           (let* ((sock (format nil "/tmp/deftape-svc-test-~d.sock" (get-universal-time)))
+                  (shm  (format nil "/tmp/deftape-svc-test-~d.shm" (get-universal-time)))
+                  (c1 (eng:engine-create :pipewire nil :shared t :sock-path sock :shm-path shm))
+                  (pid1 (eng:engine-daemon-pid c1)))
+             (unwind-protect
+                  (progn
+                    (assert-true (plusp pid1) "Auto-started service must report a positive PID")
+                    ;; Second client attaches to the EXACT same running service!
+                    (let ((c2 (eng:engine-create :pipewire nil :shared t :sock-path sock :shm-path shm)))
+                      (unwind-protect
+                           (assert-true (= (eng:engine-daemon-pid c2) pid1)
+                                        "Second client should attach to running PID ~d (got ~d)"
+                                        pid1 (eng:engine-daemon-pid c2))
+                        ;; Disconnecting c2 does NOT stop shared service
+                        (eng:engine-destroy c2)))
+                    ;; Restarting bounces to a fresh daemon PID
+                    (setf c1 (eng:engine-restart c1))
+                    (assert-true (and (plusp (eng:engine-daemon-pid c1))
+                                      (/= (eng:engine-daemon-pid c1) pid1))
+                                 "engine-restart should spawn a new daemon PID")
+                    (format t "[PASS] Shared service auto-start, attach (PID ~d), and restart (PID ~d)~%"
+                            pid1 (eng:engine-daemon-pid c1)))
+               (eng:engine-destroy c1 :shutdown t))))
       (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir)
                                   :validate t :if-does-not-exist :ignore)))
   (format t "[PASS] All DEFTAPE Lisp core tests green!~%"))

@@ -29,7 +29,10 @@
   (sock-path "" :type string)
   (shm-path "" :type string)
   (shm-fd -1 :type fixnum)
-  (shm-sap nil))
+  (shm-sap nil)
+  (shared-p nil :type boolean)
+  (pipewire-p t :type boolean)
+  (daemon-pid 0 :type fixnum))
 
 (defun default-daemon-candidates ()
   (let ((cands '()))
@@ -85,66 +88,121 @@
 
 (defvar *instance-counter* 0)
 
-(defun engine-create (&key (pipewire t))
-  "Spawn an isolated deftape-engined subprocess and map its 4 KB telemetry page."
-  (let* ((bin (load-engine-library))
-         (id (incf *instance-counter*))
-         (pid (sb-posix:getpid))
-         (rdir (runtime-dir))
-         (sock-path (format nil "~aengine-~d-~d.sock" rdir pid id))
-         (shm-path (format nil "~aengine-~d-~d.shm" rdir pid id))
-         (args (append (list "--sock" sock-path "--shm" shm-path
-                             "--parent-pid" (princ-to-string pid))
-                       (unless pipewire (list "--offline"))))
-         (proc (sb-ext:run-program bin args :wait nil :input nil :output nil :error nil)))
-    ;; Wait up to 2s for daemon socket + shm to appear
+(defun try-attach-service (sock-path shm-path &key (shared-p t) (pipewire-p t) process)
+  "Attempt to attach to an already-listening deftape-engined at SOCK-PATH/SHM-PATH.
+Returns an ENGINE-CLIENT on success, or NIL if unreachable."
+  (when (and (probe-file sock-path) (probe-file shm-path))
     (let ((sock nil) (stream nil) (fd -1) (sap nil))
       (handler-case
           (progn
-            (loop repeat 200
-                  until (and (probe-file sock-path) (probe-file shm-path))
-                  do (sleep 0.01))
-            (unless (and (probe-file sock-path) (probe-file shm-path))
-              (error "deftape-engined failed to create ~a" sock-path))
             (setf sock (make-instance 'sb-bsd-sockets:local-socket :type :stream))
             (sb-bsd-sockets:socket-connect sock sock-path)
             (setf stream (sb-bsd-sockets:socket-make-stream
-                          sock :input t :output t :external-format :utf-8 :timeout 10))
+                          sock :input t :output t :external-format :utf-8 :timeout 5))
             (setf fd (sb-posix:open shm-path sb-posix:o-rdonly))
             (setf sap (sb-posix:mmap nil +shm-size+ sb-posix:prot-read sb-posix:map-shared fd 0))
             (unless (= (sb-sys:sap-ref-32 sap 0) +shm-magic+)
-              (error "Invalid deftape telemetry shm magic"))
-            (let ((cli (make-engine-client :process proc :socket sock :stream stream
+              (error "Invalid shm magic"))
+            (let ((cli (make-engine-client :process process :socket sock :stream stream
                                            :sock-path sock-path :shm-path shm-path
-                                           :shm-fd fd :shm-sap sap)))
-              (send-cmd cli "PING")
+                                           :shm-fd fd :shm-sap sap
+                                           :shared-p shared-p :pipewire-p pipewire-p)))
+              (let ((pong (send-cmd cli "PING")))
+                (unless (and (stringp pong) (search "PONG" pong))
+                  (error "No PONG from deftape-engined")))
+              (let ((pid-resp (send-cmd cli "PID")))
+                (when (and (stringp pid-resp) (>= (length pid-resp) 3))
+                  (setf (engine-client-daemon-pid cli)
+                        (or (parse-integer pid-resp :start 3 :junk-allowed t) 0))))
               cli))
-        (error (e)
+        (error ()
           (when sap (ignore-errors (sb-posix:munmap sap +shm-size+)))
           (when (>= fd 0) (ignore-errors (sb-posix:close fd)))
           (when sock (ignore-errors (sb-bsd-sockets:socket-close sock)))
-          (when proc (ignore-errors (sb-ext:process-kill proc 15)))
-          (error e))))))
+          nil)))))
 
-(defun engine-destroy (eng)
-  "Cleanly shut down deftape-engined, unmap shared telemetry, and reap the subprocess."
+(defun ensure-engine-running (sock-path shm-path &key (pipewire t) (shared t))
+  "Connect to deftape-engined at SOCK-PATH/SHM-PATH, auto-starting it if not running."
+  ;; Fast path: attach immediately if the shared service is already up!
+  (when shared
+    (let ((existing (try-attach-service sock-path shm-path :shared-p t :pipewire-p pipewire)))
+      (when existing
+        (return-from ensure-engine-running existing))))
+  ;; Otherwise auto-start deftape-engined (detached in shared service mode, parent-bound in private mode)
+  (let* ((bin (load-engine-library))
+         (pid (sb-posix:getpid))
+         (args (append (list "--sock" sock-path "--shm" shm-path)
+                       (if shared
+                           (list "--daemon")
+                           (list "--parent-pid" (princ-to-string pid)))
+                       (unless pipewire (list "--offline"))))
+         (proc (sb-ext:run-program bin args :wait nil :input nil :output nil :error nil)))
+    (loop repeat 200
+          for cli = (try-attach-service sock-path shm-path
+                                        :shared-p shared
+                                        :pipewire-p pipewire
+                                        :process (unless shared proc))
+          when cli return cli
+          do (sleep 0.01)
+          finally (progn
+                    (when proc (ignore-errors (sb-ext:process-kill proc 15)))
+                    (error "deftape-engined failed to start at ~a" sock-path)))))
+
+(defun engine-create (&key (pipewire t) (shared pipewire) sock-path shm-path)
+  "Attach to or auto-start deftape-engined.
+When SHARED is true (default for live PipeWire), uses the shared per-user service
+socket ($XDG_RUNTIME_DIR/deftape/engined.sock) so UI reloads keep audio alive."
+  (let* ((rdir (runtime-dir))
+         (id (incf *instance-counter*))
+         (pid (sb-posix:getpid))
+         (sp (or sock-path
+                 (if shared
+                     (format nil "~aengined.sock" rdir)
+                     (format nil "~aengine-~d-~d.sock" rdir pid id))))
+         (mp (or shm-path
+                 (if shared
+                     (format nil "~aengined.shm" rdir)
+                     (format nil "~aengine-~d-~d.shm" rdir pid id)))))
+    (ensure-engine-running sp mp :pipewire pipewire :shared shared)))
+
+(defun engine-daemon-pid (eng)
+  "Return the OS PID of the connected deftape-engined process."
+  (if eng (engine-client-daemon-pid eng) 0))
+
+(defun engine-destroy (eng &key shutdown)
+  "Disconnect from deftape-engined.
+For private (non-shared) engines or when :SHUTDOWN T is passed, stops the daemon cleanly."
   (when eng
-    (ignore-errors (send-cmd eng "SHUTDOWN"))
-    (when (engine-client-shm-sap eng)
-      (ignore-errors (sb-posix:munmap (engine-client-shm-sap eng) +shm-size+))
-      (setf (engine-client-shm-sap eng) nil))
-    (when (>= (engine-client-shm-fd eng) 0)
-      (ignore-errors (sb-posix:close (engine-client-shm-fd eng)))
-      (setf (engine-client-shm-fd eng) -1))
-    (when (engine-client-socket eng)
-      (ignore-errors (sb-bsd-sockets:socket-close (engine-client-socket eng)))
-      (setf (engine-client-socket eng) nil
-            (engine-client-stream eng) nil))
-    (when (engine-client-process eng)
-      (ignore-errors (sb-ext:process-wait (engine-client-process eng)))
-      (setf (engine-client-process eng) nil))
-    (ignore-errors (delete-file (engine-client-sock-path eng)))
-    (ignore-errors (delete-file (engine-client-shm-path eng)))))
+    (let ((stop-p (or shutdown (not (engine-client-shared-p eng)))))
+      (when stop-p
+        (ignore-errors (send-cmd eng "SHUTDOWN")))
+      (when (engine-client-shm-sap eng)
+        (ignore-errors (sb-posix:munmap (engine-client-shm-sap eng) +shm-size+))
+        (setf (engine-client-shm-sap eng) nil))
+      (when (>= (engine-client-shm-fd eng) 0)
+        (ignore-errors (sb-posix:close (engine-client-shm-fd eng)))
+        (setf (engine-client-shm-fd eng) -1))
+      (when (engine-client-socket eng)
+        (ignore-errors (sb-bsd-sockets:socket-close (engine-client-socket eng)))
+        (setf (engine-client-socket eng) nil
+              (engine-client-stream eng) nil))
+      (when (engine-client-process eng)
+        (ignore-errors (sb-ext:process-wait (engine-client-process eng)))
+        (setf (engine-client-process eng) nil))
+      (when stop-p
+        (sleep 0.05)
+        (ignore-errors (delete-file (engine-client-sock-path eng)))
+        (ignore-errors (delete-file (engine-client-shm-path eng)))))))
+
+(defun engine-restart (eng)
+  "Explicitly shut down and restart deftape-engined, returning a fresh connected client."
+  (let ((pw (if eng (engine-client-pipewire-p eng) t))
+        (sh (if eng (engine-client-shared-p eng) t))
+        (sp (and eng (engine-client-sock-path eng)))
+        (mp (and eng (engine-client-shm-path eng))))
+    (when eng
+      (engine-destroy eng :shutdown t))
+    (engine-create :pipewire pw :shared sh :sock-path sp :shm-path mp)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Lock-Free Zero-Alloc Telemetry Reads (direct mmap SAP loads)

@@ -86,6 +86,9 @@ static void handle_command(deftape_engine_t *eng, deftape_shm_t *shm, int cfd, c
 
     if (strcmp(line, "PING") == 0) {
         send_line(cfd, "OK PONG");
+    } else if (strcmp(line, "PID") == 0) {
+        snprintf(resp, sizeof(resp), "OK %d", (int)getpid());
+        send_line(cfd, resp);
     } else if (strcmp(line, "SHUTDOWN") == 0) {
         send_line(cfd, "OK BYE");
         g_quit = 1;
@@ -237,17 +240,30 @@ int main(int argc, char **argv) {
     const char *sock_path = NULL;
     const char *shm_path = NULL;
     int enable_pw = 1;
+    int daemonize = 0;
     pid_t parent_pid = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
         else if (strcmp(argv[i], "--shm") == 0 && i + 1 < argc) shm_path = argv[++i];
         else if (strcmp(argv[i], "--offline") == 0) enable_pw = 0;
+        else if (strcmp(argv[i], "--daemon") == 0) daemonize = 1;
         else if (strcmp(argv[i], "--parent-pid") == 0 && i + 1 < argc) parent_pid = (pid_t)atoi(argv[++i]);
     }
     if (!sock_path || !shm_path) {
-        fprintf(stderr, "Usage: %s --sock <path> --shm <path> [--offline] [--parent-pid <pid>]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --sock <path> --shm <path> [--offline] [--daemon] [--parent-pid <pid>]\n", argv[0]);
         return 2;
+    }
+
+    if (daemonize) {
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
     }
 
     signal(SIGINT, on_sig);
@@ -310,22 +326,29 @@ int main(int argc, char **argv) {
     }
     publish_shm(eng, shm);
 
-    /* Event loop: accept client connections & publish telemetry at ~120 Hz (8ms poll) */
-    int cfd = -1;
-    char rxbuf[4096];
-    size_t rxlen = 0;
+    /* Event loop: accept up to 8 concurrent clients (UI + REPL + CLI + MCP) & publish telemetry at ~120 Hz */
+    enum { MAX_CLIENTS = 8 };
+    int cfds[MAX_CLIENTS];
+    char rxbuf[MAX_CLIENTS][4096];
+    size_t rxlen[MAX_CLIENTS];
+    for (int i = 0; i < MAX_CLIENTS; i++) { cfds[i] = -1; rxlen[i] = 0; }
     int parent_check_ticks = 0;
 
     while (!g_quit) {
-        struct pollfd pfds[2];
+        struct pollfd pfds[1 + MAX_CLIENTS];
+        int pmap[1 + MAX_CLIENTS];
         int nfds = 0;
         pfds[nfds].fd = lfd;
         pfds[nfds].events = POLLIN;
+        pmap[nfds] = -1;
         nfds++;
-        if (cfd >= 0) {
-            pfds[nfds].fd = cfd;
-            pfds[nfds].events = POLLIN;
-            nfds++;
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (cfds[i] >= 0) {
+                pfds[nfds].fd = cfds[i];
+                pfds[nfds].events = POLLIN;
+                pmap[nfds] = i;
+                nfds++;
+            }
         }
 
         int pr = poll(pfds, (nfds_t)nfds, 8);
@@ -344,38 +367,52 @@ int main(int argc, char **argv) {
         if (pfds[0].revents & POLLIN) {
             int nfd = accept(lfd, NULL, NULL);
             if (nfd >= 0) {
-                if (cfd >= 0) close(cfd);
-                cfd = nfd;
-                rxlen = 0;
+                int slot = -1;
+                for (int i = 0; i < MAX_CLIENTS; i++) {
+                    if (cfds[i] < 0) { slot = i; break; }
+                }
+                if (slot >= 0) {
+                    cfds[slot] = nfd;
+                    rxlen[slot] = 0;
+                } else {
+                    close(nfd);
+                }
             }
         }
 
-        if (cfd >= 0 && nfds > 1 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = read(cfd, rxbuf + rxlen, sizeof(rxbuf) - 1 - rxlen);
+        for (int p = 1; p < nfds; p++) {
+            int slot = pmap[p];
+            if (slot < 0 || cfds[slot] < 0) continue;
+            if (!(pfds[p].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+
+            ssize_t n = read(cfds[slot], rxbuf[slot] + rxlen[slot], sizeof(rxbuf[slot]) - 1 - rxlen[slot]);
             if (n <= 0) {
-                close(cfd);
-                cfd = -1;
-                rxlen = 0;
+                close(cfds[slot]);
+                cfds[slot] = -1;
+                rxlen[slot] = 0;
             } else {
-                rxlen += (size_t)n;
-                rxbuf[rxlen] = '\0';
-                char *start = rxbuf;
+                rxlen[slot] += (size_t)n;
+                rxbuf[slot][rxlen[slot]] = '\0';
+                char *start = rxbuf[slot];
                 char *nl;
                 while ((nl = strchr(start, '\n')) != NULL) {
                     *nl = '\0';
-                    handle_command(eng, shm, cfd, start);
+                    handle_command(eng, shm, cfds[slot], start);
                     start = nl + 1;
                     if (g_quit) break;
                 }
-                size_t rem = rxlen - (size_t)(start - rxbuf);
-                if (rem > 0 && start != rxbuf) memmove(rxbuf, start, rem);
-                rxlen = rem;
-                if (rxlen >= sizeof(rxbuf) - 1) rxlen = 0;
+                size_t rem = rxlen[slot] - (size_t)(start - rxbuf[slot]);
+                if (rem > 0 && start != rxbuf[slot]) memmove(rxbuf[slot], start, rem);
+                rxlen[slot] = rem;
+                if (rxlen[slot] >= sizeof(rxbuf[slot]) - 1) rxlen[slot] = 0;
             }
+            if (g_quit) break;
         }
     }
 
-    if (cfd >= 0) close(cfd);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (cfds[i] >= 0) close(cfds[i]);
+    }
     close(lfd);
     deftape_destroy(eng);
     munmap(shm, DEFTAPE_SHM_SIZE);
