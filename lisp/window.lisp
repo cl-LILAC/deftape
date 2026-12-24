@@ -1,9 +1,10 @@
-;;;; DEFTAPE Portastudio 3240 — Generix Desktop Window & Zero-Alloc UI Renderer.
+;;;; DEFTAPE Portastudio 3240 — Generix Desktop Window & Studio-Hardware Zero-Alloc UI Renderer.
 
 (defpackage #:deftape.generix
   (:use #:cl #:generix.protocol #:generix.ui #:generix.theme #:generix.canvas)
   (:local-nicknames (#:eng #:deftape.engine)
                     (#:s #:deftape.session)
+                    (#:spr #:deftape.sprites)
                     (#:win #:generix.windows)
                     (#:session #:generix.session)
                     (#:wm #:generix.tier1))
@@ -12,35 +13,49 @@
 (in-package #:deftape.generix)
 
 ;;; ---------------------------------------------------------------------------
-;;; Color Palettes: Tascam 424 Dark Slate (Default) & Generix Motif Native
+;;; Color Palettes: Tascam 424 MkIII Anodized Slate (Default) & Generix Motif
 ;;; ---------------------------------------------------------------------------
 
-(defconstant +slate-bg+        #x191E25FF)
-(defconstant +slate-panel+     #x222832FF)
-(defconstant +slate-strip+     #x2A313CFF)
-(defconstant +slate-strip-arm+ #x342830FF)
-(defconstant +slate-well+      #x0F1318FF)
-(defconstant +slate-hi+        #x4B5666FF)
-(defconstant +slate-lo+        #x11151BFF)
-(defconstant +slate-ink+       #xE6EEF7FF)
-(defconstant +slate-dim+       #x8C9BAEFF)
+(defconstant +slate-bg+        #x13171DFF)
+(defconstant +slate-panel+     #x1E242DFF)
+(defconstant +slate-strip+     #x262D38FF)
+(defconstant +slate-strip-arm+ #x32252CFF)
+(defconstant +slate-well+      #x0B0F14FF)
+(defconstant +slate-vfd-well+  #x060C10FF)
+(defconstant +slate-hi+        #x4A5668FF)
+(defconstant +slate-lo+        #x0E1218FF)
+(defconstant +slate-ink+       #xEAF1F9FF)
+(defconstant +slate-dim+       #x8C9CB0FF)
+(defconstant +slate-muted+     #x5E6E82FF)
 
 (defconstant +vfd-cyan+        #x4EF2C8FF)
-(defconstant +vfd-dim+         #x5E8C84FF)
-(defconstant +accent-red+      #xEB4747FF)
-(defconstant +accent-red-lo+   #x781818FF)
-(defconstant +accent-amber+    #xF2A649FF)
-(defconstant +accent-amber-lo+ #x7D4F12FF)
-(defconstant +accent-green+    #x3DDC84FF)
-(defconstant +accent-green-lo+ #x166B3BFF)
-(defconstant +accent-cyan+     #x4CC9F0FF)
-(defconstant +accent-cyan-lo+  #x185F78FF)
-(defconstant +accent-blue+     #x58A6FFFF)
+(defconstant +vfd-dim+         #x5A8D84FF)
+(defconstant +accent-red+      #xE84448FF)
+(defconstant +accent-red-hi+   #xFF7C80FF)
+(defconstant +accent-red-lo+   #x7B191CFF)
+(defconstant +accent-amber+    #xF0A340FF)
+(defconstant +accent-amber-hi+ #xFFD086FF)
+(defconstant +accent-amber-lo+ #x7D4D10FF)
+(defconstant +accent-green+    #x38D982FF)
+(defconstant +accent-green-hi+ #x86F4B8FF)
+(defconstant +accent-green-lo+ #x146438FF)
+(defconstant +accent-cyan+     #x4AC8F0FF)
+(defconstant +accent-cyan-hi+  #x9AE6FFFF)
+(defconstant +accent-cyan-lo+  #x165A74FF)
+(defconstant +accent-blue+     #x56A4FFFF)
+(defconstant +accent-blue-hi+  #x99C9FFFF)
+(defconstant +accent-blue-lo+  #x1F497AFF)
 (defconstant +white+           #xF2F6FAFF)
-(defconstant +black+           #x0C1015FF)
+(defconstant +black+           #x0A0E13FF)
 
 (defconstant +left-button+ 272)
 (defconstant +right-button+ 273)
+
+;; Pre-allocated FreeType font specs & layer tables (0 B per paint)
+(defparameter +vfd-font+ '(:mono-bold . 24))
+(defparameter +title-font+ '(:ui-bold . 14))
+(defparameter +layer-ids+ #(:active :b1 :b2 :b3 :b4 :pw))
+(defparameter +layer-labels+ #("" "A 1-8" "A 9-16" "ADAT 1" "ADAT 2" "PW"))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pre-allocated Hit-Box Pool (0 B per paint)
@@ -59,6 +74,7 @@
 
 (defclass portastudio-view (ui-node)
   ((reel :initarg :reel :accessor view-reel)
+   (atlas :initarg :atlas :initform nil :accessor view-atlas)
    (hits :initform (let ((v (make-array +max-hits+)))
                      (dotimes (i +max-hits+ v) (setf (svref v i) (make-hit-box))))
          :reader view-hits)
@@ -102,208 +118,328 @@
             return hb)))
 
 ;;; ---------------------------------------------------------------------------
-;;; Zero-Alloc Canvas Painting Helpers
+;;; Zero-Alloc Studio Hardware Painting Helpers
 ;;; ---------------------------------------------------------------------------
 
-(defun draw-clipped-text (c text x y max-w rgba cell-w &key (font :mono-small))
-  "Draw TEXT clipped to MAX-W characters without allocating a substring."
-  (when (stringp text)
-    (let* ((len (length text))
-           (max-chars (max 0 (floor max-w (max 5 cell-w))))
-           (end (min len max-chars)))
-      (when (> end 0)
-        (canvas-draw-text c text x y rgba :font font :start 0 :end end)))))
+(defun draw-clipped-text (c text x y max-w rgba &key (font :ui-small))
+  "Draw TEXT clipped cleanly to MAX-W pixels without allocating a substring."
+  (when (and (stringp text) (plusp max-w))
+    (let ((len (length text)))
+      (when (plusp len)
+        (let ((end len))
+          (loop while (and (> end 0)
+                           (> (canvas-measure-text c text :font font :start 0 :end end) max-w))
+                do (decf end))
+          (when (> end 0)
+            (canvas-draw-text c text x y rgba :font font :start 0 :end end)))))))
 
-(defun paint-hw-btn (v c x y w h label active-color fg hi lo base kind &optional (a1 0) (a2 0))
-  (let ((fill (or active-color base))
-        (ink (if active-color
-                 (if (or (eql active-color +accent-amber+)
-                         (eql active-color +accent-green+)
-                         (eql active-color +vfd-cyan+)
-                         (eql active-color +accent-cyan+))
-                     +black+
-                     +white+)
-                 fg)))
-    (canvas-fill-bevel-rect c x y w h fill hi lo :bevel 1 :sunken-p (not (null active-color)))
-    (let* ((cw (view-cell-w v))
-           (tw (* (length label) cw))
-           (tx (+ x (max 3 (floor (- w tw) 2))))
-           (ty (+ y (max 2 (floor (- h 12) 2)))))
-      (draw-clipped-text c label tx ty (- w 4) ink cw))
+(defun active-bevel-pair (active-color hi lo)
+  (cond
+    ((eql active-color +accent-red+)   (values +accent-red-hi+ +accent-red-lo+))
+    ((eql active-color +accent-amber+) (values +accent-amber-hi+ +accent-amber-lo+))
+    ((eql active-color +accent-green+) (values +accent-green-hi+ +accent-green-lo+))
+    ((eql active-color +accent-cyan+)  (values +accent-cyan-hi+ +accent-cyan-lo+))
+    ((eql active-color +vfd-cyan+)     (values #xA6FBE4FF #x1A735CFF))
+    ((eql active-color +accent-blue+)  (values +accent-blue-hi+ +accent-blue-lo+))
+    (t (values hi lo))))
+
+(defun light-accent-p (rgba)
+  (or (eql rgba +accent-amber+)
+      (eql rgba +accent-green+)
+      (eql rgba +vfd-cyan+)
+      (eql rgba +accent-cyan+)))
+
+(defun paint-hw-btn (v c x y w h label active-color fg hi lo base kind
+                     &optional (a1 0) (a2 0) &key (font :ui-small) led-color)
+  "Draw a machined-bevel studio pushbutton with accurate centered label and optional LED pip."
+  (let* ((fill (or active-color base))
+         (ink (if active-color
+                  (if (light-accent-p active-color) +black+ +white+)
+                  fg)))
+    (multiple-value-bind (bhi blo)
+        (if active-color (active-bevel-pair active-color hi lo) (values hi lo))
+      (canvas-fill-machined-bevel c x y w h fill bhi blo
+                                  :bevel 1 :sunken-p (not (null active-color))
+                                  :hairline-p t :sheen-p t))
+    ;; Optional anti-aliased LED jewel on the left inside the keycap
+    (let ((text-x0 x)
+          (text-w w))
+      (when (and led-color (>= w 38))
+        (let ((atlas (view-atlas v))
+              (pip-sz 8))
+          (canvas-blit-rgba c (spr:led-pip-sprite atlas led-color)
+                            spr:+pip-size+ spr:+pip-size+
+                            (+ x 5) (+ y (floor (- h pip-sz) 2)) pip-sz pip-sz :linear-p t)
+          (incf text-x0 11)
+          (decf text-w 11)))
+      (let* ((tw (canvas-measure-text c label :font font))
+             (tx (+ text-x0 (max 3 (floor (- text-w tw) 2))))
+             (fh (if (eq font :ui-bold) 13 11))
+             (ty (+ y (max 2 (floor (- h fh) 2)))))
+        (draw-clipped-text c label tx ty (- text-w 4) ink :font font)))
     (push-hit v x y w h kind a1 a2)))
 
-(defun paint-knob (v c cx cy radius val cap-rgba hi lo ink label kind idx)
-  "Draw a rotary potentiometer with pointer angle mapped from VAL in [0..1]."
-  (declare (ignore hi))
-  (canvas-fill-disc c cx cy radius +black+)
-  (canvas-fill-disc c cx cy (max 2 (1- radius)) lo)
-  (canvas-fill-disc c cx cy (max 2 (- radius 3)) cap-rgba)
-  ;; Angle: -135 deg (-2.356 rad) to +135 deg (+2.356 rad) relative to 12 o'clock (-pi/2)
-  (let* ((ang (+ -1.5707964f0 (* (- val 0.5f0) 4.712389f0)))
-         (r-in (max 1 (- radius 4)))
-         (x1 (+ cx (round (* (cos ang) r-in))))
-         (y1 (+ cy (round (* (sin ang) r-in))))
-         (ptr-col (if (eql cap-rgba +white+) +black+ +white+)))
-    (canvas-draw-line c cx cy x1 y1 ptr-col :thickness 2))
-  (let* ((cw (view-cell-w v))
-         (lx (- cx (floor (* (length label) cw) 2)))
-         (ly (+ cy radius 2)))
-    (canvas-draw-text c label lx ly ink :font :mono-small))
-  (push-hit v (- cx radius 3) (- cy radius 3) (+ (* 2 radius) 6) (+ (* 2 radius) 16) kind idx))
+(defun paint-transport-key (v c x y w h glyph-kind active-color hi lo base kind)
+  "Draw a chunky machined hardware transport key with an anti-aliased SDF icon."
+  (let* ((atlas (view-atlas v))
+         (fill (or active-color base))
+         (tone (cond
+                 (active-color (if (light-accent-p active-color) :dark :light))
+                 ((eq glyph-kind :rec) :red)
+                 (t :light))))
+    (multiple-value-bind (bhi blo)
+        (if active-color (active-bevel-pair active-color hi lo) (values hi lo))
+      (canvas-fill-machined-bevel c x y w h fill bhi blo
+                                  :bevel 2 :sunken-p (not (null active-color))
+                                  :hairline-p t :sheen-p t))
+    ;; Subtle recessed top indicator bar on active transport key
+    (when active-color
+      (canvas-fill-rect c (+ x 6) (+ y 3) (max 4 (- w 12)) 2
+                        (if (light-accent-p active-color) #x101814AA #xFFFFFFAA)))
+    (let* ((gw 20)
+           (gh 14)
+           (gx (+ x (floor (- w gw) 2)))
+           (gy (+ y (floor (- h gh) 2) (if active-color 1 0))))
+      (canvas-blit-rgba c (spr:transport-glyph-sprite atlas glyph-kind tone)
+                        spr:+glyph-w+ spr:+glyph-h+ gx gy gw gh :linear-p t))
+    (push-hit v x y w h kind 0 0)))
+
+(defun paint-knob (v c cx cy size val knob-kind ink label hit-kind idx)
+  "Blit a 2x supersampled anti-aliased rotary knob sprite with crisp silkscreen label."
+  (let* ((atlas (view-atlas v))
+         (half (floor size 2))
+         (kx (- cx half))
+         (ky (- cy half)))
+    (canvas-blit-rgba c (spr:knob-sprite atlas knob-kind val)
+                      spr:+knob-tex-size+ spr:+knob-tex-size+
+                      kx ky size size :linear-p t)
+    (let* ((tw (canvas-measure-text c label :font :ui-small))
+           (lx (- cx (floor tw 2)))
+           (ly (+ ky size 1)))
+      (canvas-draw-text c label lx ly ink :font :ui-small))
+    (push-hit v (- kx 2) (- ky 2) (+ size 4) (+ size 15) hit-kind idx)))
 
 (defun paint-led-meter (c x y w h level peak-hold)
-  "Draw a crisp 16-segment vertical LED peak/RMS meter (0 B allocation)."
+  "Draw a studio-grade 18-segment recessed LED peak/RMS bargraph meter (0 B allocation)."
   (canvas-fill-rect c x y w h +black+)
-  (canvas-stroke-rect c x y w h 1 #x242D38FF)
-  (let* ((segs 16)
-         (inner-h (max 16 (- h 4)))
+  (canvas-stroke-rect c x y w h 1 #x232D3AFF)
+  (let* ((segs 18)
+         (inner-h (max 18 (- h 4)))
          (step (max 2 (floor inner-h segs)))
          (seg-h (max 1 (1- step)))
          (lit (round (* (min 1.0f0 (max 0.0f0 level)) segs)))
-         (pseg (min (1- segs) (floor (* (min 1.0f0 (max 0.0f0 peak-hold)) segs)))))
+         (pseg (min (1- segs) (floor (* (min 1.0f0 (max 0.0f0 peak-hold)) segs))))
+         (bar-w (max 1 (- w 4))))
     (dotimes (s segs)
       (let* ((sy (- (+ y h -2) (* (1+ s) step)))
              (on-p (or (< s lit) (and (> peak-hold 0.04f0) (= s pseg))))
              (col (cond
-                    ((>= s 14) (if on-p +accent-red+   #x2B1416FF))
-                    ((>= s 10) (if on-p +accent-amber+ #x2B2212FF))
-                    (t         (if on-p +accent-green+ #x14261DFF)))))
-        (when (and (>= sy (+ y 1)) (> (- w 2) 0))
-          (canvas-fill-rect c (+ x 1) sy (- w 2) seg-h col))))))
+                    ((>= s 15) (if on-p +accent-red+   #x2B1418FF))
+                    ((>= s 11) (if on-p +accent-amber+ #x2B2111FF))
+                    (t         (if on-p +accent-green+ #x13241CFF)))))
+        (when (>= sy (+ y 2))
+          (canvas-fill-rect c (+ x 2) sy bar-w seg-h col)
+          ;; Subtle bright phosphor core on lit LEDs
+          (when (and on-p (>= bar-w 4) (>= seg-h 2))
+            (canvas-fill-rect c (+ x 3) sy (- bar-w 2) 1
+                              (cond ((>= s 15) #xFF9BA0FF)
+                                    ((>= s 11) #xFFE09EFF)
+                                    (t         #x9AF8C6FF)))))))))
 
-(defun paint-fader (v c x y w h gain master-p hi lo kind idx)
-  "Draw a vertical channel or master fader with unity tick and sculpted cap."
-  (declare (ignore hi lo))
-  (let* ((slot-x (+ x (floor w 2) -2))
-         (unity-y (+ y 9 (round (* (- 1.0f0 0.75f0) (max 1 (- h 18))))))
-         (cap-h 16)
+(defun paint-fader (v c x y w h gain master-p motif-p kind idx)
+  "Draw a studio console fader with silkscreen dB graduation ladder, recessed machined
+track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
+  (let* ((atlas (view-atlas v))
+         (cap-w (min 28 (max 22 w)))
+         (cap-h 22)
+         (datum-off (round (* 0.41f0 cap-h)))
+         (slot-x (+ x (floor w 2) -2))
          (travel (max 1 (- h cap-h 4)))
-         (cap-y (+ y 2 (round (* (- 1.0f0 (min 1.0f0 (max 0.0f0 gain))) travel)))))
-    ;; Unity 0 dB hairline
-    (canvas-fill-rect c (+ x 1) unity-y (- w 2) 1 #x38786EFF)
-    ;; Recessed fader slot
-    (canvas-fill-rect c slot-x (+ y 4) 4 (max 4 (- h 8)) +black+)
-    ;; Sculpted fader cap
-    (let ((cap-fill (if master-p #xC93636FF #x9AA7B6FF))
-          (cap-hi   (if master-p #xF57D7DFF #xDCE5EEFF))
-          (cap-lo   (if master-p #x6B1414FF #x3C4550FF))
-          (line-col (if master-p +white+ +black+)))
-      (canvas-fill-bevel-rect c (+ x 2) cap-y (- w 4) cap-h cap-fill cap-hi cap-lo :bevel 1)
-      (canvas-fill-rect c (+ x 3) (+ cap-y (floor cap-h 2) -1) (- w 6) 2 line-col))
+         (cap-y (+ y 2 (round (* (- 1.0f0 (min 1.0f0 (max 0.0f0 gain))) travel))))
+         (cap-x (+ x (floor (- w cap-w) 2)))
+         (tick-col (if motif-p #x4D5B69FF #x526174FF))
+         (unity-col (if motif-p #x1B6D62FF +vfd-cyan+)))
+    ;; Silkscreen dB graduation ticks aligned to exact cap datum hairline
+    (dolist (frac '(0.0f0 0.125f0 0.25f0 0.375f0 0.50f0 0.625f0 0.75f0 0.875f0 1.0f0))
+      (let* ((ty (+ y 2 datum-off (round (* frac travel))))
+             (unity-p (< (abs (- frac 0.25f0)) 0.01f0))
+             (major-p (or unity-p (< (abs (- frac 0.0f0)) 0.01f0)
+                          (< (abs (- frac 0.50f0)) 0.01f0)
+                          (< (abs (- frac 1.0f0)) 0.01f0)))
+             (tw (if unity-p 7 (if major-p 5 3)))
+             (col (if unity-p unity-col tick-col)))
+        (canvas-fill-rect c (- slot-x tw 2) ty tw (if unity-p 2 1) col)
+        (canvas-fill-rect c (+ slot-x 6) ty tw (if unity-p 2 1) col)))
+    ;; Machined recessed fader slot (dark channel + subtle right catch-light)
+    (canvas-fill-rect c (1- slot-x) (+ y 4) 6 (max 4 (- h 8)) #x06090DFF)
+    (canvas-fill-rect c slot-x (+ y 5) 4 (max 2 (- h 10)) #x0B1016FF)
+    (canvas-fill-rect c (+ slot-x 4) (+ y 5) 1 (max 2 (- h 10)) #x333F4EFF)
+    ;; Sculpted concave fader cap sprite with soft cast shadow
+    (canvas-blit-rgba c (spr:fader-cap-sprite atlas master-p)
+                      spr:+fader-cap-w+ spr:+fader-cap-h+
+                      cap-x cap-y cap-w cap-h :linear-p t)
     (push-hit v x y w h kind idx h)))
 
-(defun paint-reels (c x y w h angle playing-p recording-p)
-  "Draw dual spinning NAB tape reels inside the smoked cassette window."
-  (canvas-fill-bevel-rect c x y w h +slate-well+ #x384556FF #x080A0EFF :bevel 1 :sunken-p t)
-  (let* ((r (min (floor (* h 36) 100) (floor (* w 16) 100)))
-         (cx1 (+ x (floor (* w 30) 100)))
-         (cx2 (+ x (floor (* w 70) 100)))
-         (cy  (+ y (floor (* h 55) 100)))
-         (hub-r (max 4 (floor r 4))))
-    ;; Tape path to headblock
-    (canvas-draw-line c (- cx1 (floor r 2)) (+ cy (floor r 2)) (+ x (floor (* w 35) 100)) (+ y h -10) #x614B37FF :thickness 2)
-    (canvas-draw-line c (+ x (floor (* w 35) 100)) (+ y h -10) (+ x (floor (* w 65) 100)) (+ y h -10) #x614B37FF :thickness 2)
-    (canvas-draw-line c (+ x (floor (* w 65) 100)) (+ y h -10) (+ cx2 (floor r 2)) (+ cy (floor r 2)) #x614B37FF :thickness 2)
-    ;; Headblock
-    (canvas-fill-rect c (+ x (floor (* w 44) 100)) (+ y h -14) (floor (* w 12) 100) 9 #x35404EFF)
-    (when recording-p
-      (canvas-fill-disc c (+ x (floor w 2)) (+ y h -10) 3 +accent-red+))
-    ;; Two reels
-    (dolist (cx (list cx1 cx2))
-      (canvas-fill-disc c cx cy r #x6B7A8CFF)
-      (canvas-fill-disc c cx cy (max 2 (- r 2)) #x3A261BFF)
-      ;; 3 rotating NAB spokes
-      (dotimes (k 3)
-        (let* ((a (+ angle (* k 2.0943951f0)))
-               (sx (+ cx (round (* (cos a) (- r 3)))))
-               (sy (+ cy (round (* (sin a) (- r 3))))))
-          (canvas-draw-line c cx cy sx sy #xC8D6E6FF :thickness 2)))
-      (canvas-fill-disc c cx cy hub-r (if recording-p +accent-red+ #xCFD8E3FF))
-      (canvas-fill-disc c cx cy (max 2 (floor hub-r 2)) +black+))
-    ;; Tally pill
-    (let ((tally-col (cond (recording-p +accent-red+) (playing-p +accent-green+) (t #x313C4AFF)))
-          (tally-fg  (if (or recording-p playing-p) +black+ +slate-dim+))
-          (tally-txt (cond (recording-p "REC") (playing-p "PLAY") (t "STOP"))))
-      (canvas-fill-rect c (+ x 6) (+ y 5) 44 15 tally-col)
-      (canvas-draw-text c tally-txt (+ x 11) (+ y 6) tally-fg :font :mono-small))))
+(defun paint-reels (v c x y w h angle playing-p recording-p)
+  "Draw the smoked-glass Portastudio cassette deck bay with supersampled spinning
+brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
+  (let* ((atlas (view-atlas v))
+         (reel-sz (min (- h 16) (floor (* w 30) 100) 76))
+         (rx1 (+ x (floor (* w 28) 100) (- (floor reel-sz 2))))
+         (rx2 (+ x (floor (* w 72) 100) (- (floor reel-sz 2))))
+         (ry  (+ y (floor (- h reel-sz) 2) -1))
+         (cy-bot (+ y h -12)))
+    ;; Recessed smoked acrylic bay
+    (canvas-fill-machined-bevel c x y w h +slate-well+ #x3B4758FF #x06080BFF
+                                :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
+    ;; Subtle upper smoked-glass reflection sheen
+    (canvas-fill-rect c (+ x 3) (+ y 3) (- w 6) 10 #x17202BFF)
+    (canvas-fill-rect c (+ x 3) (+ y 13) (- w 6) 1 #x233040FF)
+    ;; Subtle deck well backing plate
+    (canvas-fill-rect c (+ x 14) (+ y h -22) (- w 28) 18 #x11171FFF)
+    (canvas-draw-groove c (+ x 14) (+ y h -22) (- w 28) :hi-rgba #x2A3544FF :lo-rgba #x070A0EFF)
+
+    ;; Magnetic tape path from left reel -> rollers -> headblock -> right reel
+    (let ((gx1 (+ x (floor (* w 33) 100)))
+          (gx2 (+ x (floor (* w 67) 100)))
+          (tape-col #x7A5A3EFF))
+      (canvas-draw-line c (+ rx1 (floor reel-sz 3)) (+ ry (- reel-sz 12)) gx1 cy-bot tape-col :thickness 2)
+      (canvas-draw-line c gx1 cy-bot gx2 cy-bot tape-col :thickness 2)
+      (canvas-draw-line c gx2 cy-bot (+ rx2 (floor (* reel-sz 2) 3)) (+ ry (- reel-sz 12)) tape-col :thickness 2)
+      ;; Stainless tape guide rollers (anti-aliased pip sprites)
+      (canvas-blit-rgba c (spr:screw-sprite atlas) spr:+screw-size+ spr:+screw-size+
+                        (- gx1 5) (- cy-bot 5) 10 10 :linear-p t)
+      (canvas-blit-rgba c (spr:screw-sprite atlas) spr:+screw-size+ spr:+screw-size+
+                        (- gx2 5) (- cy-bot 5) 10 10 :linear-p t))
+
+    ;; Machined 3-head assembly (Erase / Rec / Play)
+    (let* ((hw 44)
+           (hx (+ x (floor (- w hw) 2)))
+           (hy (+ y h -18)))
+      (canvas-fill-machined-bevel c hx hy hw 13 #x313C4BFF #x637388FF #x12171EFF
+                                  :bevel 1 :hairline-p t :sheen-p t)
+      ;; Head gap slits
+      (canvas-fill-rect c (+ hx 9) (+ hy 4) 2 5 #x11161DFF)
+      (canvas-fill-rect c (+ hx 21) (+ hy 4) 2 5 #x11161DFF)
+      (canvas-fill-rect c (+ hx 33) (+ hy 4) 2 5 #x11161DFF)
+      ;; Record/Play head tally jewel
+      (when (or recording-p playing-p)
+        (canvas-blit-rgba c (spr:led-pip-sprite atlas (if recording-p :red :green))
+                          spr:+pip-size+ spr:+pip-size+
+                          (+ hx 17) (- hy 7) 10 10 :linear-p t)))
+
+    ;; Twin 2x supersampled brushed-aluminum NAB tape reels
+    (let ((sprite (spr:reel-sprite atlas angle recording-p)))
+      (canvas-blit-rgba c sprite spr:+reel-tex-size+ spr:+reel-tex-size+
+                        rx1 ry reel-sz reel-sz :linear-p t)
+      (canvas-blit-rgba c sprite spr:+reel-tex-size+ spr:+reel-tex-size+
+                        rx2 ry reel-sz reel-sz :linear-p t))
+
+    ;; Sleek tally badge with glowing LED jewel in top-left corner
+    (let* ((pill-w 54)
+           (pill-h 17)
+           (px (+ x 7))
+           (py (+ y 6))
+           (pip-col (cond (recording-p :red) (playing-p :green) (t :off)))
+           (txt-col (cond (recording-p +accent-red-hi+) (playing-p +accent-green-hi+) (t +slate-dim+)))
+           (txt (cond (recording-p "REC") (playing-p "PLAY") (t "STOP"))))
+      (canvas-fill-rect c px py pill-w pill-h #x0F151DFF)
+      (canvas-stroke-rect c px py pill-w pill-h 1 (cond (recording-p #x6A2024FF)
+                                                        (playing-p #x1D5C3BFF)
+                                                        (t #x2A3544FF)))
+      (canvas-blit-rgba c (spr:led-pip-sprite atlas pip-col) spr:+pip-size+ spr:+pip-size+
+                        (+ px 4) (+ py 4) 9 9 :linear-p t)
+      (canvas-draw-text c txt (+ px 16) (+ py 3) txt-col :font :ui-small))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zone A: Permanent 36-Channel Top Tape Bridge
 ;;; ---------------------------------------------------------------------------
 
 (defun paint-tape-bridge (v c x y w h reel)
-  (canvas-fill-bevel-rect c x y w h +slate-well+ #x3B4656FF #x080B0FFF :bevel 1 :sunken-p t)
-  (let* ((leg-w 104)
-         (bx (+ x leg-w 4))
-         (bw (max 200 (- w leg-w 10)))
+  (let* ((atlas (view-atlas v))
+         (leg-w 114)
+         (bx (+ x leg-w 6))
+         (bw (max 200 (- w leg-w 12)))
          (tracks (s:session-tracks reel))
          (layer (s:session-layer reel))
          (compact (eq (s:session-density reel) :compact)))
-    ;; Left legend
-    (canvas-draw-text c "TAPE BRIDGE" (+ x 8) (+ y 8) +vfd-cyan+ :font :mono-small)
-    (canvas-draw-text c "36 CH OVERVIEW" (+ x 8) (+ y 24) +slate-dim+ :font :mono-small)
-    (canvas-draw-text c "CLICK TO JUMP" (+ x 8) (+ y 40) +slate-dim+ :font :mono-small)
-    (canvas-fill-disc c (+ x 12) (+ y h -11) 3 +accent-red+)
-    (canvas-draw-text c "ARM" (+ x 18) (+ y h -17) +accent-red+ :font :mono-small)
-    (canvas-fill-rect c (+ x 54) (+ y h -13) 6 4 +vfd-cyan+)
-    (canvas-draw-text c "VIEW" (+ x 64) (+ y h -17) +vfd-cyan+ :font :mono-small)
-    (canvas-fill-rect c (+ x leg-w) (+ y 4) 1 (- h 8) #x283342FF)
+    (canvas-fill-machined-bevel c x y w h +slate-well+ #x3B4758FF #x070A0EFF
+                                :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
+    ;; Left legend block
+    (canvas-fill-rect c (+ x 2) (+ y 2) (- leg-w 2) (- h 4) #x111720FF)
+    (canvas-draw-groove c (+ x leg-w) (+ y 4) (- h 8) :orientation :vertical
+                        :hi-rgba #x2D3949FF :lo-rgba #x070A0EFF)
+    (canvas-draw-text c "TAPE BRIDGE" (+ x 10) (+ y 8) +vfd-cyan+ :font :ui-bold)
+    (canvas-draw-text c "36 CH OVERVIEW" (+ x 10) (+ y 24) +slate-dim+ :font :ui-small)
+    (canvas-draw-text c "Click bank to jump" (+ x 10) (+ y 38) +slate-muted+ :font :ui-small)
+    ;; Anti-aliased ARM LED legend + VIEW indicator
+    (canvas-blit-rgba c (spr:led-pip-sprite atlas :red) spr:+pip-size+ spr:+pip-size+
+                      (+ x 9) (+ y h -17) 9 9 :linear-p t)
+    (canvas-draw-text c "ARM" (+ x 20) (+ y h -18) +accent-red-hi+ :font :ui-small)
+    (canvas-fill-rect c (+ x 56) (+ y h -14) 8 3 +vfd-cyan+)
+    (canvas-draw-text c "VIEW" (+ x 67) (+ y h -18) +vfd-cyan+ :font :ui-small)
 
     ;; 5 Bank Frames: Analog 1-8, 9-16, ADAT 1, ADAT 2, PW Apps (36 total)
-    (let* ((gap 5)
+    (let* ((gap 6)
            (avail (- bw (* gap 4)))
            (gx bx))
-      (dolist (spec '((:b1 "ANALOG 1-8"  0  8 #x58A6FFFF)
-                      (:b2 "ANALOG 9-16" 8  8 #x58A6FFFF)
-                      (:b3 "ADAT 1"     16  8 #xF2A649FF)
-                      (:b4 "ADAT 2"     24  8 #xF2A649FF)
-                      (:pw "PW APPS"    32  4 #x3DDC84FF)))
+      (dolist (spec '((:b1 "ANALOG 1-8"  0  8 #x6CB4FFFF)
+                      (:b2 "ANALOG 9-16" 8  8 #x6CB4FFFF)
+                      (:b3 "ADAT 1"     16  8 #xF2AE52FF)
+                      (:b4 "ADAT 2"     24  8 #xF2AE52FF)
+                      (:pw "PW APPS"    32  4 #x4AE290FF)))
         (let* ((bid (first spec))
                (blbl (second spec))
                (start (third spec))
                (cnt (fourth spec))
                (bcol (fifth spec))
-               (gw (max 40 (floor (* avail cnt) 36)))
+               (gw (max 44 (floor (* avail cnt) 36)))
                (active-bank (or (eq layer bid)
                                 (and compact (or (and (eq layer :b1) (eq bid :b2))
                                                  (and (eq layer :b3) (eq bid :b4)))))))
-          (canvas-fill-rect c gx (+ y 4) gw (- h 8) (if active-bank #x17292DFF #x12171EFF))
-          (canvas-stroke-rect c gx (+ y 4) gw (- h 8) 1 (if active-bank +vfd-cyan+ #x283342FF))
-          (draw-clipped-text c blbl (+ gx 4) (+ y 6) (- gw 6) (if active-bank +vfd-cyan+ bcol) (view-cell-w v))
+          ;; Bank chassis & subtle header bar
+          (canvas-fill-rect c gx (+ y 4) gw (- h 8) (if active-bank #x13242AFF #x10151DFF))
+          (canvas-fill-rect c (+ gx 1) (+ y 5) (- gw 2) 14 (if active-bank #x1B333AFF #x171E28FF))
+          (canvas-stroke-rect c gx (+ y 4) gw (- h 8) 1 (if active-bank +vfd-cyan+ #x283444FF))
+          (draw-clipped-text c blbl (+ gx 5) (+ y 6) (- gw 8)
+                             (if active-bank +vfd-cyan+ bcol) :font :ui-small)
 
-          (let ((cw (max 4 (floor (- gw 6) cnt)))
-                (bar-top (+ y 22))
-                (bar-h (max 16 (- h 38))))
+          (let ((cw (max 4 (floor (- gw 8) cnt)))
+                (bar-top (+ y 24))
+                (bar-h (max 16 (- h 40))))
             (dotimes (k cnt)
               (let* ((idx (+ start k))
                      (tr (svref tracks idx))
                      (head (if (and (> idx 0) (s:track-state-stereo-head-p (svref tracks (1- idx))))
                                (svref tracks (1- idx))
                                tr))
-                     (cx (+ gx 3 (* k cw)))
+                     (cx (+ gx 4 (* k cw)))
                      (bar-w (max 3 (- cw 2)))
                      (vis (s:channel-visible-p reel idx))
                      (pk (s:track-state-peak tr))
                      (lit (round (* (min 1.0f0 pk) bar-h))))
-                ;; Clip latch at top
-                (canvas-fill-rect c cx (+ y 18) bar-w 3
-                                  (if (s:track-state-clipped-p tr) +accent-red+ #x1D2530FF))
-                ;; Peak bar
-                (canvas-fill-rect c cx bar-top bar-w bar-h (if vis #x17242BFF #x0D1218FF))
+                ;; Clip latch LED at top
+                (canvas-fill-rect c cx (+ y 20) bar-w 3
+                                  (if (s:track-state-clipped-p tr) +accent-red+ #x212B38FF))
+                ;; Peak meter well
+                (canvas-fill-rect c cx bar-top bar-w bar-h (if vis #x17262EFF #x0C1118FF))
+                (canvas-stroke-rect c cx bar-top bar-w bar-h 1 #x1C2633FF)
                 (when (> lit 0)
                   (let ((mcol (cond ((> pk 0.88f0) +accent-red+)
                                     ((> pk 0.65f0) +accent-amber+)
                                     (t +accent-green+))))
-                    (canvas-fill-rect c cx (+ bar-top (- bar-h lit)) bar-w lit mcol)))
+                    (canvas-fill-rect c (+ cx 1) (+ bar-top (- bar-h lit))
+                                      (max 1 (- bar-w 2)) lit mcol)))
                 ;; Stereo-link underline bracket
                 (when (and (s:track-state-stereo-head-p tr) (< (1+ k) cnt))
                   (canvas-fill-rect c cx (+ bar-top bar-h 1) (+ cw bar-w) 1 +accent-cyan+))
-                ;; Armed dot
+                ;; Armed anti-aliased LED jewel
                 (when (s:track-state-armed-p head)
-                  (canvas-fill-disc c (+ cx (floor bar-w 2)) (+ y h -11) 2 +accent-red+))
-                ;; Active-on-faders cyan underline
+                  (canvas-blit-rgba c (spr:led-pip-sprite atlas :red) spr:+pip-size+ spr:+pip-size+
+                                    (+ cx (floor (- bar-w 7) 2)) (+ y h -15) 7 7 :linear-p t))
+                ;; Active-on-faders cyan bar
                 (when vis
-                  (canvas-fill-rect c cx (+ y h -6) bar-w 2 +vfd-cyan+))
+                  (canvas-fill-rect c cx (+ y h -7) bar-w 2 +vfd-cyan+))
                 (push-hit v cx (+ y 4) cw (- h 8) :bridge-ch idx))))
           (incf gx (+ gw gap)))))))
 
@@ -312,7 +448,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun paint-channel-strip (v c x y w h reel idx compact-p motif-p chrome-ramp)
-  (let* ((tracks (s:session-tracks reel))
+  (let* ((atlas (view-atlas v))
+         (tracks (s:session-tracks reel))
          (tr (svref tracks idx))
          (st-p (and (s:track-state-stereo-head-p tr) (< (1+ idx) eng:+max-tracks+)))
          (mate (when st-p (svref tracks (1+ idx))))
@@ -325,94 +462,123 @@
          (lo (if motif-p (bevel-ramp-lo chrome-ramp) +slate-lo+))
          (ink (if motif-p (bevel-ramp-fg chrome-ramp) +slate-ink+))
          (dim (if motif-p #x24303AFF +slate-dim+))
-         (btn-base (if motif-p #x8C9CA9FF #x2C3440FF))
-         (cw (view-cell-w v)))
-    ;; Strip chassis
-    (canvas-fill-bevel-rect c x y w h bg hi lo :bevel 1)
-    ;; Top status stripe (red armed / cyan stereo / flash)
-    (cond
-      (flash-p (canvas-stroke-rect c x y w h 2 +vfd-cyan+))
-      (armed   (canvas-fill-rect c (+ x 1) (+ y 1) (- w 2) 3 +accent-red+))
-      (st-p    (canvas-fill-rect c (+ x 1) (+ y 1) (- w 2) 3 +accent-cyan+)))
+         (btn-base (if motif-p #x8C9CA9FF #x2C3543FF)))
+    ;; Machined strip chassis
+    (canvas-fill-machined-bevel c x y w h bg hi lo
+                                :bevel 1 :hairline-p t :sheen-p t
+                                :accent-top-rgba (cond (armed +accent-red+)
+                                                       (st-p +accent-cyan+)
+                                                       (t nil)))
+    (when flash-p
+      (canvas-stroke-rect c x y w h 2 +vfd-cyan+))
 
     ;; Row 1: Channel number badge + ST/M stereo-link toggle
-    (let ((ry (+ y 6)))
-      (canvas-fill-rect c (+ x 4) ry (if st-p 38 22) 15 +slate-well+)
-      (canvas-draw-text c (if st-p (s:track-state-stereo-num-text tr) (s:track-state-num-text tr))
-                        (+ x 7) (+ ry 1) (if st-p +accent-cyan+ +accent-amber+) :font :mono-small)
+    (let ((ry (+ y 7)))
+      (let* ((num-txt (if st-p (s:track-state-stereo-num-text tr) (s:track-state-num-text tr)))
+             (num-w (if st-p 42 26)))
+        (canvas-fill-rect c (+ x 5) ry num-w 16 +slate-well+)
+        (canvas-stroke-rect c (+ x 5) ry num-w 16 1 (if st-p #x235264FF #x303C4CFF))
+        (canvas-draw-text c num-txt (+ x 9) (+ ry 2)
+                          (if st-p +accent-cyan+ +accent-amber+) :font :mono-bold))
       (when (and (evenp idx) (< (1+ idx) eng:+max-tracks+))
-        (paint-hw-btn v c (+ x w -26) ry 22 15 (if st-p "ST" "M")
-                      (when st-p +accent-cyan+) ink hi lo btn-base :stereo-link idx))
+        (paint-hw-btn v c (+ x w -28) ry 23 16 (if st-p "ST" "M")
+                      (when st-p +accent-cyan+) ink hi lo btn-base :stereo-link idx 0 :font :ui-small))
 
-      ;; Row 2: Track name
+      ;; Row 2: Track name in clean proportional studio silkscreen (:ui-bold)
+      (incf ry 20)
+      (draw-clipped-text c (s:track-state-name tr) (+ x 6) ry (- w 12) ink :font :ui-bold)
+
+      ;; Row 3: Clickable PipeWire / 16Rig Source Jack Pill with colored status pip
       (incf ry 18)
-      (draw-clipped-text c (s:track-state-name tr) (+ x 5) ry (- w 10) ink cw)
-
-      ;; Row 3: Clickable PipeWire / 16Rig Source Pill
-      (incf ry 16)
       (let* ((sk (s:track-state-source-kind tr))
-             (sbg (cond ((= sk eng:+src-pw-app+) #x10261EFF)
-                        ((= sk eng:+src-hw-adat+) #x261E11FF)
-                        (t #x141A22FF)))
-             (sfg (cond ((= sk eng:+src-pw-app+) +accent-green+)
-                        ((= sk eng:+src-hw-adat+) +accent-amber+)
-                        ((= sk eng:+src-none+) +slate-dim+)
-                        (t #x96C4EEFF))))
-        (canvas-fill-rect c (+ x 4) ry (- w 8) 16 sbg)
-        (canvas-stroke-rect c (+ x 4) ry (- w 8) 16 1 #x334052FF)
-        (draw-clipped-text c (s:track-state-source-label tr) (+ x 7) (+ ry 1) (- w 14) sfg cw)
-        (push-hit v (+ x 4) ry (- w 8) 16 :cycle-src idx))
+             (sbg (cond ((= sk eng:+src-pw-app+) #x0E231BFF)
+                        ((= sk eng:+src-hw-adat+) #x251C10FF)
+                        ((= sk eng:+src-hw-analog+) #x13202EFF)
+                        (t #x10151DFF)))
+             (sfg (cond ((= sk eng:+src-pw-app+) +accent-green-hi+)
+                        ((= sk eng:+src-hw-adat+) +accent-amber-hi+)
+                        ((= sk eng:+src-none+) +slate-muted+)
+                        (t #x9AC8F4FF)))
+             (pip-col (cond ((= sk eng:+src-pw-app+) :green)
+                            ((= sk eng:+src-hw-adat+) :amber)
+                            ((= sk eng:+src-hw-analog+) :cyan)
+                            (t :off))))
+        (canvas-fill-rect c (+ x 5) ry (- w 10) 18 sbg)
+        (canvas-stroke-rect c (+ x 5) ry (- w 10) 18 1 #x303D4FFF)
+        (canvas-blit-rgba c (spr:led-pip-sprite atlas pip-col) spr:+pip-size+ spr:+pip-size+
+                          (+ x 8) (+ ry 5) 8 8 :linear-p t)
+        (draw-clipped-text c (s:track-state-source-label tr) (+ x 18) (+ ry 3) (- w 26) sfg :font :ui-small)
+        (push-hit v (+ x 5) ry (- w 10) 18 :cycle-src idx))
 
-      ;; Row 4: Rotary Knobs (TRIM red cap + PAN/BAL white cap)
+      ;; Subtle etched divider groove above rotary pots
       (incf ry 22)
+      (canvas-draw-groove c (+ x 5) ry (- w 10) :hi-rgba #x3D495AFF :lo-rgba #x131820FF)
+      (incf ry 5)
+
+      ;; Row 4: Supersampled Anti-Aliased Rotary Knobs (TRIM crimson + PAN/BAL ivory)
       (if compact-p
-          (let ((cx (+ x (floor w 2))))
-            (paint-knob v c cx (+ ry 10) 9 (s:track-state-trim tr) +accent-red+ hi lo dim "TRM" :knob-trim idx)
-            (incf ry 34)
-            (paint-knob v c cx (+ ry 10) 9 (* 0.5f0 (+ 1.0f0 (s:track-state-pan tr))) +white+ hi lo dim (if st-p "BAL" "PAN") :knob-pan idx)
-            (incf ry 34))
-          (let ((k1 (+ x (floor w 3)))
-                (k2 (+ x (floor (* 2 w) 3))))
-            (paint-knob v c k1 (+ ry 11) 10 (s:track-state-trim tr) +accent-red+ hi lo dim "TRIM" :knob-trim idx)
-            (paint-knob v c k2 (+ ry 11) 10 (* 0.5f0 (+ 1.0f0 (s:track-state-pan tr))) +white+ hi lo dim (if st-p "BAL" "PAN") :knob-pan idx)
-            (incf ry 38)))
+          (let ((cx (+ x (floor w 2)))
+                (ksz 28))
+            (paint-knob v c cx (+ ry 14) ksz (s:track-state-trim tr) :trim dim "TRM" :knob-trim idx)
+            (incf ry 42)
+            (paint-knob v c cx (+ ry 14) ksz (* 0.5f0 (+ 1.0f0 (s:track-state-pan tr))) :pan dim
+                        (if st-p "BAL" "PAN") :knob-pan idx)
+            (incf ry 42))
+          (let* ((ksz (min 36 (max 28 (floor (- w 14) 2))))
+                 (k1 (+ x (floor w 4) 3))
+                 (k2 (+ x (floor (* 3 w) 4) -3)))
+            (paint-knob v c k1 (+ ry (floor ksz 2)) ksz (s:track-state-trim tr) :trim dim "TRIM" :knob-trim idx)
+            (paint-knob v c k2 (+ ry (floor ksz 2)) ksz (* 0.5f0 (+ 1.0f0 (s:track-state-pan tr))) :pan dim
+                        (if st-p "BAL" "PAN") :knob-pan idx)
+            (incf ry (+ ksz 18))))
 
-      ;; Row 5: Illuminated Tactile Switches (ARM / MON / M / S)
-      (let* ((bw (floor (- w 11) 2))
-             (bh 19)
-             (x1 (+ x 4))
+      ;; Row 5: Machined Tactile Switches (ARM / MON / M / S)
+      (let* ((bw (floor (- w 13) 2))
+             (bh 21)
+             (x1 (+ x 5))
              (x2 (+ x1 bw 3)))
-        (paint-hw-btn v c x1 ry bw bh "ARM" (when armed +accent-red+) ink hi lo btn-base :arm idx)
-        (paint-hw-btn v c x2 ry bw bh "MON" (when (s:track-state-mon-p tr) +accent-cyan+) ink hi lo btn-base :mon idx)
-        (incf ry (+ bh 3))
-        (paint-hw-btn v c x1 ry bw bh "M" (when (s:track-state-mute-p tr) +accent-amber+) ink hi lo btn-base :mute idx)
-        (paint-hw-btn v c x2 ry bw bh "S" (when (s:track-state-solo-p tr) +accent-green+) ink hi lo btn-base :solo idx)
-        (incf ry (+ bh 6)))
+        (paint-hw-btn v c x1 ry bw bh "ARM" (when armed +accent-red+) ink hi lo btn-base :arm idx 0
+                      :led-color (if armed :red :off))
+        (paint-hw-btn v c x2 ry bw bh "MON" (when (s:track-state-mon-p tr) +accent-cyan+) ink hi lo btn-base :mon idx 0
+                      :led-color (if (s:track-state-mon-p tr) :cyan :off))
+        (incf ry (+ bh 4))
+        (paint-hw-btn v c x1 ry bw bh "M" (when (s:track-state-mute-p tr) +accent-amber+) ink hi lo btn-base :mute idx 0)
+        (paint-hw-btn v c x2 ry bw bh "S" (when (s:track-state-solo-p tr) +accent-green+) ink hi lo btn-base :solo idx 0)
+        (incf ry (+ bh 7)))
 
-      ;; Row 6: Vertical Fader + Single/Dual LED Meters + dB Readout
-      (let* ((db-h 16)
-             (fader-h (max 64 (- (+ y h) ry db-h 4)))
-             (mw (if st-p 7 9))
+      ;; Etched divider above fader bay
+      (canvas-draw-groove c (+ x 5) ry (- w 10) :hi-rgba #x3D495AFF :lo-rgba #x131820FF)
+      (incf ry 6)
+
+      ;; Row 6: Sculpted Concave Fader + Studio LED Bargraph Meter + Recessed dB Readout
+      (let* ((db-h 20)
+             (fader-h (max 64 (- (+ y h) ry db-h 5)))
+             (mw (if st-p 8 11))
              (meter-total (if st-p (+ (* 2 mw) 2) mw))
-             (fw 24)
-             (group-w (+ fw 6 meter-total))
-             (fx (+ x (max 4 (floor (- w group-w) 2))))
-             (mx (+ fx fw 6)))
-        (paint-fader v c fx ry fw fader-h (s:track-state-gain tr) nil hi lo :fader idx)
+             (fw 28)
+             (group-w (+ fw 8 meter-total))
+             (fx (+ x (max 6 (floor (- w group-w) 2))))
+             (mx (+ fx fw 8)))
+        (paint-fader v c fx ry fw fader-h (s:track-state-gain tr) nil motif-p :fader idx)
         (paint-led-meter c mx ry mw fader-h (s:track-state-peak tr) (s:track-state-peak-hold tr))
         (when mate
           (paint-led-meter c (+ mx mw 2) ry mw fader-h (s:track-state-peak mate) (s:track-state-peak-hold mate)))
-        ;; dB readout
+        ;; Recessed dB readout pill
         (let* ((db (s:track-state-db-text tr))
-               (tx (+ x (max 3 (floor (- w (* (length db) cw)) 2)))))
-          (draw-clipped-text c db tx (+ ry fader-h 2) (- w 6) dim cw))))))
+               (dby (+ ry fader-h 4))
+               (tw (canvas-measure-text c db :font :mono-small))
+               (tx (+ x (max 4 (floor (- w tw) 2)))))
+          (canvas-fill-rect c (+ x 6) dby (- w 12) 15 #x131820FF)
+          (canvas-stroke-rect c (+ x 6) dby (- w 12) 15 1 #x2A3545FF)
+          (canvas-draw-text c db tx (+ dby 2) dim :font :mono-small))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zone B Right: Transport, VFD Counter, Locators, Takes & Master Bay
 ;;; ---------------------------------------------------------------------------
 
 (defun paint-transport-bay (v c x y w h reel motif-p chrome-ramp)
-  (let* ((e (s:session-engine reel))
+  (let* ((atlas (view-atlas v))
+         (e (s:session-engine reel))
          (playing (and e (eng:engine-playing-p e)))
          (recording (and e (eng:engine-recording-p e)))
          (bg (if motif-p (bevel-ramp-base chrome-ramp) +slate-panel+))
@@ -420,115 +586,153 @@
          (lo (if motif-p (bevel-ramp-lo chrome-ramp) +slate-lo+))
          (ink (if motif-p (bevel-ramp-fg chrome-ramp) +slate-ink+))
          (dim (if motif-p #x24303AFF +slate-dim+))
-         (btn-base (if motif-p #x8C9CA9FF #x2C3440FF))
-         (cw (view-cell-w v))
-         (ix (+ x 8))
-         (iw (- w 16))
-         (cy (+ y 7)))
-    (canvas-fill-bevel-rect c x y w h bg hi lo :bevel 1)
+         (btn-base (if motif-p #x8C9CA9FF #x2B3442FF))
+         (ix (+ x 10))
+         (iw (- w 20))
+         (cy (+ y 9)))
+    ;; Machined transport chassis with corner faceplate screws
+    (canvas-fill-machined-bevel c x y w h bg hi lo :bevel 1 :hairline-p t :sheen-p t)
+    (let ((scr (spr:screw-sprite atlas)))
+      (canvas-blit-rgba c scr spr:+screw-size+ spr:+screw-size+ (+ x 4) (+ y 4) 8 8 :linear-p t)
+      (canvas-blit-rgba c scr spr:+screw-size+ spr:+screw-size+ (+ x w -12) (+ y 4) 8 8 :linear-p t)
+      (canvas-blit-rgba c scr spr:+screw-size+ spr:+screw-size+ (+ x 4) (+ y h -12) 8 8 :linear-p t)
+      (canvas-blit-rgba c scr spr:+screw-size+ spr:+screw-size+ (+ x w -12) (+ y h -12) 8 8 :linear-p t))
 
-    ;; Header
-    (canvas-draw-text c "PORTASTUDIO 3240" ix cy (if motif-p ink +vfd-cyan+) :font :mono-small)
-    (let ((atxt (s:session-armed-text reel)))
-      (canvas-draw-text c atxt (+ x w -8 (* -1 (length atxt) cw)) cy dim :font :mono-small))
-    (incf cy 18)
+    ;; Header Silkscreen + Armed Tally Pip
+    (canvas-draw-text c "PORTASTUDIO 3240" (+ ix 6) (- cy 1) (if motif-p ink +vfd-cyan+) :font +title-font+)
+    (let* ((atxt (s:session-armed-text reel))
+           (aw (canvas-measure-text c atxt :font :mono-small))
+           (ax (+ ix iw -4 (- aw)))
+           (any-armed (plusp (s::session-last-armed-count reel))))
+      (canvas-blit-rgba c (spr:led-pip-sprite atlas (if any-armed :red :off))
+                        spr:+pip-size+ spr:+pip-size+ (- ax 12) (+ cy 2) 9 9 :linear-p t)
+      (canvas-draw-text c atxt ax (+ cy 1) (if any-armed +accent-red-hi+ dim) :font :mono-small))
+    (incf cy 21)
 
-    ;; Spinning Tape Reels Window
-    (paint-reels c ix cy iw 88 (s:session-reel-angle reel) playing recording)
-    (incf cy 94)
+    ;; Smoked-Glass Spinning Tape Reels Window
+    (paint-reels v c ix cy iw 92 (s:session-reel-angle reel) playing recording)
+    (incf cy 98)
 
-    ;; VFD Tape Counter
-    (canvas-fill-bevel-rect c ix cy iw 42 +slate-well+ #x3B4656FF #x080B0FFF :bevel 1 :sunken-p t)
-    (canvas-draw-text c (s:session-vfd-text reel) (+ ix 10) (+ cy 8)
-                      (if recording +accent-red+ +vfd-cyan+) :scale 2 :font :mono)
+    ;; Vacuum Fluorescent Display (VFD) Tape Counter (true 24px bold FreeType digits)
+    (canvas-fill-machined-bevel c ix cy iw 48 +slate-vfd-well+ #x3B4758FF #x04070AFF
+                                :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
+    ;; Subtle glass specular highlight across upper edge of VFD
+    (canvas-fill-rect c (+ ix 3) (+ cy 3) (- iw 6) 8 #x0D1920FF)
+    (canvas-draw-text c (s:session-vfd-text reel) (+ ix 11) (+ cy 10)
+                      (if recording +accent-red-hi+ +vfd-cyan+) :font +vfd-font+)
     (let ((tk (s:active-take reel)))
       (when tk
-        (canvas-draw-text c (s:take-entry-label tk) (+ ix iw -64) (+ cy 8) +vfd-dim+ :font :mono-small)))
-    (canvas-draw-text c "48kHz 32f" (+ ix iw -68) (+ cy 23) +vfd-dim+ :font :mono-small)
-    (incf cy 48)
+        (let* ((lbl (s:take-entry-label tk))
+               (lw (canvas-measure-text c lbl :font :ui-small))
+               (px (+ ix iw -9 (- lw) -10)))
+          (canvas-fill-rect c px (+ cy 7) (+ lw 10) 15 #x132229FF)
+          (canvas-stroke-rect c px (+ cy 7) (+ lw 10) 15 1 #x23444EFF)
+          (canvas-draw-text c lbl (+ px 5) (+ cy 9) +accent-amber-hi+ :font :ui-small))))
+    (let* ((fmt "48kHz · 32f")
+           (fw (canvas-measure-text c fmt :font :mono-small)))
+      (canvas-draw-text c fmt (+ ix iw -9 (- fw)) (+ cy 29) +vfd-dim+ :font :mono-small))
+    (incf cy 54)
 
     ;; Locators (MEMO 1 / MEMO 2)
     (let* ((half (floor (- iw 6) 2))
-           (go-w (- half 32)))
-      (paint-hw-btn v c ix cy go-w 20 "MEMO 1" nil ink hi lo btn-base :goto-memo 1)
-      (paint-hw-btn v c (+ ix go-w 2) cy 30 20 "SET" nil ink hi lo btn-base :set-memo 1)
-      (paint-hw-btn v c (+ ix half 6) cy go-w 20 "MEMO 2" nil ink hi lo btn-base :goto-memo 2)
-      (paint-hw-btn v c (+ ix half 6 go-w 2) cy 30 20 "SET" nil ink hi lo btn-base :set-memo 2))
-    (incf cy 26)
+           (go-w (- half 34)))
+      (paint-hw-btn v c ix cy go-w 21 "MEMO 1" nil ink hi lo btn-base :goto-memo 1)
+      (paint-hw-btn v c (+ ix go-w 2) cy 32 21 "SET" nil dim hi lo btn-base :set-memo 1)
+      (paint-hw-btn v c (+ ix half 6) cy go-w 21 "MEMO 2" nil ink hi lo btn-base :goto-memo 2)
+      (paint-hw-btn v c (+ ix half 6 go-w 2) cy 32 21 "SET" nil dim hi lo btn-base :set-memo 2))
+    (incf cy 27)
 
-    ;; Chunky Transport Keys (|<<, <<, STOP, PLAY, REC)
+    ;; Chunky Tactile Transport Deck with Anti-Aliased Vector Icons
     (let* ((tw (floor (- iw 16) 5))
-           (th 28)
+           (th 32)
            (tx ix))
-      (paint-hw-btn v c tx cy tw th "|<<" nil ink hi lo btn-base :rtz)
+      (paint-transport-key v c tx cy tw th :rtz nil hi lo btn-base :rtz)
       (incf tx (+ tw 4))
-      (paint-hw-btn v c tx cy tw th "<<" nil ink hi lo btn-base :rew)
+      (paint-transport-key v c tx cy tw th :rew nil hi lo btn-base :rew)
       (incf tx (+ tw 4))
-      (paint-hw-btn v c tx cy tw th "STOP" (unless playing +accent-amber+) ink hi lo btn-base :stop)
+      (paint-transport-key v c tx cy tw th :stop (unless playing +accent-amber+) hi lo btn-base :stop)
       (incf tx (+ tw 4))
-      (paint-hw-btn v c tx cy tw th "PLAY" (when playing +accent-green+) ink hi lo btn-base :play)
+      (paint-transport-key v c tx cy tw th :play (when playing +accent-green+) hi lo btn-base :play)
       (incf tx (+ tw 4))
-      (paint-hw-btn v c tx cy (- (+ ix iw) tx) th "REC" (when recording +accent-red+) ink hi lo btn-base :rec))
-    (incf cy 36)
+      (paint-transport-key v c tx cy (- (+ ix iw) tx) th :rec (when recording +accent-red+) hi lo btn-base :rec))
+    (incf cy 40)
+
+    ;; Etched Divider
+    (canvas-draw-groove c ix cy iw :hi-rgba #x3D495AFF :lo-rgba #x0F141BFF)
+    (incf cy 7)
 
     ;; Full-Take Reel Shelf
-    (canvas-draw-text c "FULL-TAKE REELS" ix cy dim :font :mono-small)
-    (paint-hw-btn v c (+ ix iw -88) (- cy 2) 42 18 "STAR"
+    (canvas-draw-text c "FULL-TAKE REELS" ix (+ cy 2) dim :font :ui-bold)
+    (paint-hw-btn v c (+ ix iw -90) (- cy 1) 43 19 "STAR"
                   (when (and (s:active-take reel) (s:take-entry-starred-p (s:active-take reel))) +accent-amber+)
                   ink hi lo btn-base :star-take)
-    (paint-hw-btn v c (+ ix iw -42) (- cy 2) 42 18 "+NEW" nil +accent-green+ hi lo btn-base :new-take)
-    (incf cy 20)
+    (paint-hw-btn v c (+ ix iw -43) (- cy 1) 43 19 "+NEW" nil +accent-green-hi+ hi lo btn-base :new-take)
+    (incf cy 23)
     (let ((tx ix)
           (row-y cy)
           (active-id (s:session-active-take-id reel)))
       (dolist (tk (s:session-takes reel))
         (let* ((lbl (s:take-entry-label tk))
-               (chip-w (+ 14 (* (length lbl) cw) (if (s:take-entry-starred-p tk) 10 0))))
+               (act (= (s:take-entry-id tk) active-id))
+               (star-p (s:take-entry-starred-p tk))
+               (tw (canvas-measure-text c lbl :font :ui-small))
+               (chip-w (+ 16 tw (if star-p 12 0))))
           (when (> (+ tx chip-w) (+ ix iw))
             (setf tx ix)
-            (incf row-y 22))
-          (when (< row-y (+ cy 46))
-            (paint-hw-btn v c tx row-y chip-w 19 lbl
-                          (when (= (s:take-entry-id tk) active-id) +accent-amber+)
+            (incf row-y 23))
+          (when (< row-y (+ cy 48))
+            (paint-hw-btn v c tx row-y chip-w 20 lbl
+                          (when act +accent-amber+)
                           ink hi lo btn-base :select-take (s:take-entry-id tk))
-            (when (s:take-entry-starred-p tk)
-              (canvas-draw-text c "*" (+ tx chip-w -10) (+ row-y 2)
-                                (if (= (s:take-entry-id tk) active-id) +black+ +accent-amber+)
-                                :font :mono-small))
+            (when star-p
+              (canvas-blit-rgba c (spr:star-sprite atlas act) spr:+pip-size+ spr:+pip-size+
+                                (+ tx chip-w -14) (+ row-y 5) 10 10 :linear-p t))
             (incf tx (+ chip-w 4)))))
       (setf cy (+ row-y 26)))
 
-    ;; Master Fader + Dual L/R Meters + Monitor/Rig Status
-    (let ((rem-h (max 92 (- (+ y h) cy 8))))
-      (canvas-fill-rect c ix cy iw 1 #x343F4FFF)
-      (incf cy 6)
-      (decf rem-h 6)
-      ;; Left column: Master fader + L/R meters
-      (let ((fader-h (max 56 (- rem-h 32))))
-        (canvas-draw-text c "MASTER" (+ ix 2) cy dim :font :mono-small)
-        (paint-fader v c ix (+ cy 15) 26 fader-h (s:session-master-gain reel) t hi lo :master-fader 0)
-        (paint-led-meter c (+ ix 30) (+ cy 15) 9 fader-h (s:session-master-peak-l reel) (s:session-master-peak-l reel))
-        (paint-led-meter c (+ ix 41) (+ cy 15) 9 fader-h (s:session-master-peak-r reel) (s:session-master-peak-r reel))
-        (canvas-draw-text c (s:session-master-db-text reel) ix (+ cy 17 fader-h) dim :font :mono-small))
+    ;; Master Fader + Dual L/R Studio Meters + Monitor/Rig Status
+    (let ((rem-h (max 98 (- (+ y h) cy 10))))
+      (canvas-draw-groove c ix cy iw :hi-rgba #x3D495AFF :lo-rgba #x0F141BFF)
+      (incf cy 7)
+      (decf rem-h 7)
+      ;; Left column: Crimson Master fader + Dual L/R meters
+      (let ((fader-h (max 56 (- rem-h 36))))
+        (canvas-draw-text c "MASTER" (+ ix 2) cy dim :font :ui-bold)
+        (paint-fader v c ix (+ cy 16) 28 fader-h (s:session-master-gain reel) t motif-p :master-fader 0)
+        (paint-led-meter c (+ ix 33) (+ cy 16) 10 fader-h (s:session-master-peak-l reel) (s:session-master-peak-l reel))
+        (paint-led-meter c (+ ix 45) (+ cy 16) 10 fader-h (s:session-master-peak-r reel) (s:session-master-peak-r reel))
+        (canvas-fill-rect c ix (+ cy 19 fader-h) 55 15 #x11161EFF)
+        (canvas-stroke-rect c ix (+ cy 19 fader-h) 55 15 1 #x283444FF)
+        (let* ((mdb (s:session-master-db-text reel))
+               (mw (canvas-measure-text c mdb :font :mono-small)))
+          (canvas-draw-text c mdb (+ ix (max 2 (floor (- 55 mw) 2))) (+ cy 21 fader-h) dim :font :mono-small)))
 
-      ;; Right column: DIM/MONO + Output Sink + Engine Status
-      (let* ((rx (+ ix 60))
-             (rw (- iw 60))
+      ;; Right column: DIM/MONO + Output Sink + Engine Status + Utility Keys
+      (let* ((rx (+ ix 64))
+             (rw (- iw 64))
              (bw (floor (- rw 4) 2)))
-        (paint-hw-btn v c rx cy bw 20 "DIM -18" (when (s:session-master-dim-p reel) +accent-amber+) ink hi lo btn-base :master-dim)
-        (paint-hw-btn v c (+ rx bw 4) cy (- rw bw 4) 20 "MONO" (when (s:session-master-mono-p reel) +accent-blue+) ink hi lo btn-base :master-mono)
+        (paint-hw-btn v c rx cy bw 21 "DIM -18" (when (s:session-master-dim-p reel) +accent-amber+)
+                      ink hi lo btn-base :master-dim)
+        (paint-hw-btn v c (+ rx bw 4) cy (- rw bw 4) 21 "MONO" (when (s:session-master-mono-p reel) +accent-blue+)
+                      ink hi lo btn-base :master-mono)
 
-        ;; Clickable Output Sink selector
-        (canvas-fill-bevel-rect c rx (+ cy 26) rw 22 +slate-well+ #x3B4656FF #x080B0FFF :bevel 1 :sunken-p t)
-        (draw-clipped-text c (s:session-sink-line reel) (+ rx 5) (+ cy 30) (- rw 10) +accent-green+ cw)
+        ;; Clickable Output Sink selector with green status jewel
+        (canvas-fill-machined-bevel c rx (+ cy 26) rw 22 +slate-well+ #x3B4758FF #x070A0EFF
+                                    :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
+        (canvas-blit-rgba c (spr:led-pip-sprite atlas :green) spr:+pip-size+ spr:+pip-size+
+                          (+ rx 5) (+ cy 33) 8 8 :linear-p t)
+        (draw-clipped-text c (s:session-sink-line reel) (+ rx 16) (+ cy 31) (- rw 24) +accent-green-hi+ :font :ui-small)
         (push-hit v rx (+ cy 26) rw 22 :cycle-sink)
 
-        ;; Engine status + RESCAN / RESTART buttons
-        (canvas-fill-bevel-rect c rx (+ cy 52) rw 36 +slate-well+ #x3B4656FF #x080B0FFF :bevel 1 :sunken-p t)
-        (draw-clipped-text c (s:session-status-line reel) (+ rx 5) (+ cy 56) (- rw 10) +slate-ink+ cw)
-        (draw-clipped-text c (s:session-rate-text reel) (+ rx 5) (+ cy 71) (- rw 10) +vfd-cyan+ cw)
-        (paint-hw-btn v c rx (+ cy 92) bw 20 "RESCAN RIG" nil ink hi lo btn-base :rescan)
-        (paint-hw-btn v c (+ rx bw 4) (+ cy 92) (- rw bw 4) 20 "RESTART ENG" nil ink hi lo btn-base :restart-eng)))))
+        ;; Sunken Engine Telemetry LCD
+        (canvas-fill-machined-bevel c rx (+ cy 53) rw 38 +slate-vfd-well+ #x3B4758FF #x070A0EFF
+                                    :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
+        (draw-clipped-text c (s:session-status-line reel) (+ rx 7) (+ cy 58) (- rw 14) +slate-ink+ :font :ui-small)
+        (draw-clipped-text c (s:session-rate-text reel) (+ rx 7) (+ cy 74) (- rw 14) +vfd-cyan+ :font :mono-small)
+
+        ;; Utility buttons
+        (paint-hw-btn v c rx (+ cy 96) bw 21 "RESCAN RIG" nil ink hi lo btn-base :rescan)
+        (paint-hw-btn v c (+ rx bw 4) (+ cy 96) (- rw bw 4) 21 "RESTART ENG" nil ink hi lo btn-base :restart-eng)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Retained UI Protocol Implementation
@@ -538,6 +742,8 @@
   (values (max (ui-min-w v) w) (max (ui-min-h v) h)))
 
 (defmethod ui-render ((v portastudio-view) canvas theme root)
+  (unless (view-atlas v)
+    (setf (view-atlas v) (spr:ensure-sprite-atlas)))
   (let* ((x (ui-draw-x v root))
          (y (ui-draw-y v root))
          (w (ui-w v))
@@ -549,58 +755,55 @@
          (hi (if motif-p (bevel-ramp-hi chrome-ramp) +slate-hi+))
          (lo (if motif-p (bevel-ramp-lo chrome-ramp) +slate-lo+))
          (ink (if motif-p (bevel-ramp-fg chrome-ramp) +slate-ink+))
-         (btn-base (if motif-p #x8C9CA9FF #x2C3440FF))
-         (cw (view-cell-w v)))
+         (btn-base (if motif-p #x8C9CA9FF #x2B3442FF)))
     (setf (view-draw-x v) x
           (view-draw-y v) y)
     (reset-hits v)
-    (with-canvas-clip (canvas x y w h)
+    (handler-case
+        (with-canvas-clip (canvas x y w h)
       (canvas-fill-rect canvas x y w h bg)
 
-      ;; Zone A: Top 36-Ch Tape Bridge (72px)
-      (let ((bridge-h 72))
+      ;; Zone A: Top 36-Ch Tape Bridge (74px)
+      (let ((bridge-h 74))
         (paint-tape-bridge v canvas (+ x 6) (+ y 6) (- w 12) bridge-h reel)
 
         ;; Zone B: Main Deck
         (let* ((deck-y (+ y bridge-h 12))
-               (deck-h (max 240 (- h bridge-h 36)))
-               (bay-w (min 316 (max 260 (floor w 3))))
+               (deck-h (max 240 (- h bridge-h 38)))
+               (bay-w (min 328 (max 276 (floor w 3))))
                (mix-x (+ x 6))
                (mix-w (max 360 (- w bay-w 18)))
                (bay-x (+ mix-x mix-w 6)))
 
-          ;; Smart Layer & Utility Bar
-          (let* ((lbar-h 28)
-                 (lx (+ mix-x 4))
-                 (ly (+ deck-y 4))
+          ;; Smart Layer & Utility Bar (machined rail)
+          (let* ((lbar-h 30)
+                 (lx (+ mix-x 5))
+                 (ly (+ deck-y 5))
                  (layer (s:session-layer reel))
                  (compact (eq (s:session-density reel) :compact)))
-            (canvas-fill-bevel-rect canvas mix-x deck-y mix-w lbar-h
-                                    (if motif-p (bevel-ramp-sel chrome-ramp) +slate-panel+) hi lo :bevel 1)
-            ;; Left layer buttons
-            (dolist (spec (list (cons :active (s:session-active-layer-text reel))
-                                (cons :b1 "A 1-8")
-                                (cons :b2 "A 9-16")
-                                (cons :b3 "ADAT 1")
-                                (cons :b4 "ADAT 2")
-                                (cons :pw "PW")))
-              (let* ((lid (car spec))
-                     (lbl (cdr spec))
-                     (bw (+ 12 (* (length lbl) cw)))
-                     (act (when (eq layer lid)
+            (canvas-fill-machined-bevel canvas mix-x deck-y mix-w lbar-h
+                                        (if motif-p (bevel-ramp-sel chrome-ramp) +slate-panel+) hi lo
+                                        :bevel 1 :hairline-p t :sheen-p t)
+            ;; Left layer buttons (zero-alloc table lookup)
+            (dotimes (i 6)
+              (let* ((lid (svref +layer-ids+ i))
+                     (lbl (if (zerop i) (s:session-active-layer-text reel) (svref +layer-labels+ i)))
+                     (is-act (eq layer lid))
+                     (fnt (if is-act :ui-bold :ui-small))
+                     (bw (+ 16 (canvas-measure-text canvas lbl :font fnt)))
+                     (act (when is-act
                             (if (eq lid :active) +vfd-cyan+ +accent-blue+))))
-                (paint-hw-btn v canvas lx ly bw 20 lbl act ink hi lo btn-base :layer
-                              (position lid '(:active :b1 :b2 :b3 :b4 :pw)))
-                (incf lx (+ bw 3))))
+                (paint-hw-btn v canvas lx ly bw 20 lbl act ink hi lo btn-base :layer i 0 :font fnt)
+                (incf lx (+ bw 4))))
 
             ;; Right utility toggles
-            (let ((rx (+ mix-x mix-w -4)))
+            (let ((rx (+ mix-x mix-w -5)))
               (flet ((rbtn (lbl active-col kind)
-                       (let ((bw (+ 10 (* (length lbl) cw))))
+                       (let ((bw (+ 14 (canvas-measure-text canvas lbl :font :ui-small))))
                          (decf rx bw)
                          (when (> rx (+ lx 4))
                            (paint-hw-btn v canvas rx ly bw 20 lbl active-col ink hi lo btn-base kind))
-                         (decf rx 3))))
+                         (decf rx 4))))
                 (rbtn (if motif-p "MOTIF" "SLATE") (when motif-p +accent-cyan+) :toggle-skin)
                 (rbtn (if compact "16-MIX" "8-WIDE") (when compact +accent-blue+) :toggle-density)
                 (rbtn "DISARM" nil :disarm-all)
@@ -609,16 +812,16 @@
                   (rbtn "CLR CLIP" +accent-red+ :clear-clips)))))
 
           ;; Channel Strips Area
-          (let* ((sy (+ deck-y 32))
-                 (sh (max 180 (- deck-h 32)))
+          (let* ((sy (+ deck-y 35))
+                 (sh (max 180 (- deck-h 35)))
                  (vis (s:visible-strip-indices reel))
                  (vcnt (s:visible-strip-count reel))
                  (compact (eq (s:session-density reel) :compact))
                  (max-show (if compact 16 8))
                  (show (min vcnt max-show))
-                 (gap 4)
+                 (gap 5)
                  (sw (if (plusp show)
-                         (min (if compact 96 142)
+                         (min (if compact 96 144)
                               (max 54 (floor (- mix-w (* gap (max 0 (1- show)))) show)))
                          110)))
             (dotimes (k show)
@@ -628,18 +831,20 @@
           ;; Right Transport & Take Reel Bay
           (paint-transport-bay v canvas bay-x deck-y bay-w deck-h reel motif-p chrome-ramp)))
 
-      ;; Footer Status / Toast Bar (20px)
-      (let ((fy (+ y h -20))
+      ;; Footer Status / Toast Bar (22px)
+      (let ((fy (+ y h -22))
             (show-toast (and (plusp (length (s:session-toast-text reel)))
                              (<= (get-internal-real-time) (s:session-toast-until reel)))))
-        (canvas-fill-rect canvas x fy w 20 #x11161DFF)
-        (canvas-fill-rect canvas x fy w 1 #x2B3645FF)
+        (canvas-fill-rect canvas x fy w 22 #x0E131AFF)
+        (canvas-draw-groove canvas x fy w :hi-rgba #x2B3646FF :lo-rgba #x070A0EFF)
         (draw-clipped-text canvas
                            (if show-toast
                                (s:session-toast-text reel)
-                               "Space:Play/Stop  R:Rec  0:RTZ  1-6:Layers  D:8/16-Wide  M:Slate/Motif  Right-Click Knob/Fader:Reset")
-                           (+ x 8) (+ fy 3) (- w 16)
-                           (if show-toast +vfd-cyan+ +slate-dim+) cw)))))
+                               "Space: Play/Stop   ·   R: Rec   ·   0: RTZ   ·   1-6: Layers   ·   D: 8/16-Wide   ·   M: Slate/Motif   ·   Right-Click Knob/Fader: Reset")
+                           (+ x 10) (+ fy 5) (- w 20)
+                           (if show-toast +vfd-cyan+ +slate-dim+) :font :ui-small)))
+      (error (e)
+        (ignore-errors (s::set-toast reel (format nil "Render err: ~a" e)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pointer & Keyboard Interaction
@@ -793,7 +998,7 @@
 (define-application deftape (:title "DEFTAPE · Portastudio 3240" :default-activity :dev)
   "Tape-first Common Lisp multitrack Portastudio workstation."
   (let* ((reel (s:open-reel :pipewire t))
-         (v (make-instance 'portastudio-view :reel reel))
+         (v (make-instance 'portastudio-view :reel reel :atlas (spr:ensure-sprite-atlas)))
          (app (make-instance 'deftape-app :view v)))
     (setf (view-cell-w v) (max 6 (measure-text "M" :font :mono-small)))
     (ui-attach (ui-app-root app) v)
