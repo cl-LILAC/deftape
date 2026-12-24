@@ -68,6 +68,8 @@
    (drag-y0 :initform 0 :accessor view-drag-y0)
    (drag-h :initform 100 :accessor view-drag-h)
    (drag-val0 :initform 0.0f0 :accessor view-drag-val0)
+   (draw-x :initform 0 :accessor view-draw-x)
+   (draw-y :initform 0 :accessor view-draw-y)
    (cell-w :initform 7 :accessor view-cell-w))
   (:default-initargs :weight 1 :min-w 980 :min-h 580 :focusable-p t :id :deftape-deck))
 
@@ -549,6 +551,8 @@
          (ink (if motif-p (bevel-ramp-fg chrome-ramp) +slate-ink+))
          (btn-base (if motif-p #x8C9CA9FF #x2C3440FF))
          (cw (view-cell-w v)))
+    (setf (view-draw-x v) x
+          (view-draw-y v) y)
     (reset-hits v)
     (with-canvas-clip (canvas x y w h)
       (canvas-fill-rect canvas x y w h bg)
@@ -662,92 +666,94 @@
 
 (defmethod ui-handle-pointer ((v portastudio-view) phase x y button mods)
   (declare (ignore mods))
-  (let* ((root (ui-root-of v))
-         (lx (+ x (if root (root-origin-x root) 0)))
-         (ly (+ y (if root (root-origin-y root) 0)))
+  (let* ((lx (+ (view-draw-x v) (- x (ui-x v))))
+         (ly (+ (view-draw-y v) (- y (ui-y v))))
          (reel (view-reel v)))
-    (case phase
-      (:press
-       (let ((hb (find-hit v lx ly)))
-         (when hb
-           (let ((k (hit-box-kind hb))
-                 (a1 (hit-box-arg1 hb)))
-             (cond
-               ;; Right-click on fader/knob resets to unity/center
-               ((and (= button +right-button+) (member k '(:fader :master-fader :knob-trim :knob-pan)))
-                (case k
-                  (:fader (s:set-track-gain reel a1 0.75f0))
-                  (:master-fader (s:set-master-gain reel 0.75f0))
-                  (:knob-trim (s:set-track-trim reel a1 0.50f0))
-                  (:knob-pan (s:set-track-pan reel a1 0.0f0)))
-                (ui-invalidate v)
-                (return-from ui-handle-pointer t))
-               ((= button +left-button+)
-                (case k
-                  ((:fader :master-fader)
-                   (setf (view-drag-kind v) k
-                         (view-drag-idx v) a1
-                         (view-drag-y0 v) (hit-box-y hb)
-                         (view-drag-h v) (hit-box-h hb))
-                   (update-drag v lx ly)
-                   (ui-invalidate v)
-                   (return-from ui-handle-pointer (values t v)))
-                  ((:knob-trim :knob-pan)
-                   (let ((tr (svref (s:session-tracks reel) a1)))
-                     (setf (view-drag-kind v) k
-                           (view-drag-idx v) a1
-                           (view-drag-y0 v) ly
-                           (view-drag-val0 v) (if (eq k :knob-trim)
-                                                  (s:track-state-trim tr)
-                                                  (s:track-state-pan tr))))
-                   (ui-invalidate v)
-                   (return-from ui-handle-pointer (values t v)))
-                  (:bridge-ch (s:jump-to-channel reel a1))
-                  (:layer
-                   (let ((sym (nth a1 '(:active :b1 :b2 :b3 :b4 :pw))))
-                     (when sym
-                       (setf (s:session-layer reel) sym)
-                       (s:refresh-cached-counts reel))))
-                  (:toggle-density
-                   (setf (s:session-density reel)
-                         (if (eq (s:session-density reel) :wide) :compact :wide))
-                   (s:refresh-cached-counts reel))
-                  (:toggle-skin
-                   (setf (s:session-skin reel)
-                         (if (eq (s:session-skin reel) :slate) :motif :slate)))
-                  (:stereo-link (s:toggle-stereo-link reel a1))
-                  (:cycle-src (s:cycle-track-source reel a1))
-                  (:arm (s:toggle-track-armed reel a1))
-                  (:mon (s:toggle-track-monitor reel a1))
-                  (:mute (s:toggle-track-mute reel a1))
-                  (:solo (s:toggle-track-solo reel a1))
-                  (:arm-view (s:arm-visible-tracks reel))
-                  (:disarm-all (s:disarm-all-tracks reel))
-                  (:clear-clips (s:clear-all-clips reel))
-                  (:play (s:toggle-play reel))
-                  (:stop (s:stop-transport reel))
-                  (:rec (s:toggle-record reel))
-                  (:rtz (s:return-to-zero reel))
-                  (:rew (s:rewind-jump reel 5))
-                  (:goto-memo (s:goto-memo reel a1))
-                  (:set-memo (s:store-memo reel a1))
-                  (:select-take (s:select-take reel a1))
-                  (:new-take (s:create-new-take reel))
-                  (:star-take (s:toggle-star-take reel))
-                  (:master-dim (s:toggle-master-dim reel))
-                  (:master-mono (s:toggle-master-mono reel))
-                  (:cycle-sink (s:cycle-output-sink reel))
-                  (:rescan (s:rescan-rig reel))
-                  (:restart-eng (s:restart-engine reel)))
-                (ui-invalidate v)))))))
-      (:move
-       (when (view-drag-kind v)
-         (update-drag v lx ly)
-         (ui-invalidate v)))
-      ((:release :cancel)
-       (when (view-drag-kind v)
-         (setf (view-drag-kind v) nil)
-         (s:save-reel reel)))))
+    (handler-case
+        (case phase
+          (:press
+           (let ((hb (find-hit v lx ly)))
+             (when hb
+               (let ((k (hit-box-kind hb))
+                     (a1 (hit-box-arg1 hb)))
+                 (cond
+                   ;; Right-click on fader/knob resets to unity/center
+                   ((and (= button +right-button+) (member k '(:fader :master-fader :knob-trim :knob-pan)))
+                    (case k
+                      (:fader (s:set-track-gain reel a1 0.75f0))
+                      (:master-fader (s:set-master-gain reel 0.75f0))
+                      (:knob-trim (s:set-track-trim reel a1 0.50f0))
+                      (:knob-pan (s:set-track-pan reel a1 0.0f0)))
+                    (ui-invalidate v)
+                    (return-from ui-handle-pointer t))
+                   ((= button +left-button+)
+                    (case k
+                      ((:fader :master-fader)
+                       (setf (view-drag-kind v) k
+                             (view-drag-idx v) a1
+                             (view-drag-y0 v) (hit-box-y hb)
+                             (view-drag-h v) (hit-box-h hb))
+                       (update-drag v lx ly)
+                       (ui-invalidate v)
+                       (return-from ui-handle-pointer (values t v)))
+                      ((:knob-trim :knob-pan)
+                       (let ((tr (svref (s:session-tracks reel) a1)))
+                         (setf (view-drag-kind v) k
+                               (view-drag-idx v) a1
+                               (view-drag-y0 v) ly
+                               (view-drag-val0 v) (if (eq k :knob-trim)
+                                                      (s:track-state-trim tr)
+                                                      (s:track-state-pan tr))))
+                       (ui-invalidate v)
+                       (return-from ui-handle-pointer (values t v)))
+                      (:bridge-ch (s:jump-to-channel reel a1))
+                      (:layer
+                       (let ((sym (nth a1 '(:active :b1 :b2 :b3 :b4 :pw))))
+                         (when sym
+                           (setf (s:session-layer reel) sym)
+                           (s:refresh-cached-counts reel))))
+                      (:toggle-density
+                       (setf (s:session-density reel)
+                             (if (eq (s:session-density reel) :wide) :compact :wide))
+                       (s:refresh-cached-counts reel))
+                      (:toggle-skin
+                       (setf (s:session-skin reel)
+                             (if (eq (s:session-skin reel) :slate) :motif :slate)))
+                      (:stereo-link (s:toggle-stereo-link reel a1))
+                      (:cycle-src (s:cycle-track-source reel a1))
+                      (:arm (s:toggle-track-armed reel a1))
+                      (:mon (s:toggle-track-monitor reel a1))
+                      (:mute (s:toggle-track-mute reel a1))
+                      (:solo (s:toggle-track-solo reel a1))
+                      (:arm-view (s:arm-visible-tracks reel))
+                      (:disarm-all (s:disarm-all-tracks reel))
+                      (:clear-clips (s:clear-all-clips reel))
+                      (:play (s:toggle-play reel))
+                      (:stop (s:stop-transport reel))
+                      (:rec (s:toggle-record reel))
+                      (:rtz (s:return-to-zero reel))
+                      (:rew (s:rewind-jump reel 5))
+                      (:goto-memo (s:goto-memo reel a1))
+                      (:set-memo (s:store-memo reel a1))
+                      (:select-take (s:select-take reel a1))
+                      (:new-take (s:create-new-take reel))
+                      (:star-take (s:toggle-star-take reel))
+                      (:master-dim (s:toggle-master-dim reel))
+                      (:master-mono (s:toggle-master-mono reel))
+                      (:cycle-sink (s:cycle-output-sink reel))
+                      (:rescan (s:rescan-rig reel))
+                      (:restart-eng (s:restart-engine reel)))
+                    (ui-invalidate v)))))))
+          ((:motion :move)
+           (when (view-drag-kind v)
+             (update-drag v lx ly)
+             (ui-invalidate v)))
+          ((:release :cancel)
+           (when (view-drag-kind v)
+             (setf (view-drag-kind v) nil)
+             (s:save-reel reel))))
+      (error (e)
+        (ignore-errors (s::set-toast reel (format nil "UI err: ~a" e))))))
   t)
 
 (defmethod win:app-handle-key ((app deftape-app) window engine kc ks mods state)
