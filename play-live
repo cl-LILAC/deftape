@@ -6,7 +6,7 @@
 (require :asdf)
 
 (defvar *root* (directory-namestring (truename *load-truename*)))
-(defvar *files* '("lisp/packages" "lisp/engine-client" "lisp/session" "lisp/sprites" "lisp/window"))
+(defvar *files* '("lisp/packages" "lisp/engine-client" "lisp/session" "lisp/fonts" "lisp/sprites" "lisp/window"))
 
 (defun fail (control &rest args)
   (format *error-output* "~&~?~%" control args)
@@ -134,7 +134,7 @@
                               (funcall (find-symbol "WINDOW-ENTRY" "GENERIX.WINDOWS") window)))))
         (funcall (find-symbol "UNREGISTER-SESSION-POLLER" "GENERIX.SESSION") :deftape)
         (funcall (find-symbol "UNREGISTER-SESSION-HIGH-RATE-HOOK" "GENERIX.SESSION") :deftape)
-        (dolist (name '("DEFTAPE.GENERIX" "DEFTAPE.SPRITES" "DEFTAPE.SESSION" "DEFTAPE.ENGINE"))
+        (dolist (name '("DEFTAPE.GENERIX" "DEFTAPE.SPRITES" "DEFTAPE.FONTS" "DEFTAPE.SESSION" "DEFTAPE.ENGINE"))
           (let ((pkg (find-package name)))
             (when pkg
               (dolist (table '("*COMMANDS*" "*APPLICATIONS*"))
@@ -151,6 +151,7 @@
         (asdf:load-asd ,(format nil "~adeftape.asd" *root*))
         (dolist (file ',*files*) (load (format nil "~a~a.fasl" ,out (substitute #\- #\/ file))))
         (setf (symbol-value (find-symbol "*LIBRARY-PATH*" "DEFTAPE.ENGINE")) ,*daemon-path*)
+        (setf (symbol-value (find-symbol "*FONT-DIR*" "DEFTAPE.FONTS")) ,(format nil "~aassets/fonts/" *root*))
         (setf (get :deftape :live-version) ,out))
       (unless (funcall (find-symbol "INVOKE-COMMAND" "GENERIX.PROTOCOL")
                        (find-symbol "OPEN-DEFTAPE" "DEFTAPE.GENERIX") nil)

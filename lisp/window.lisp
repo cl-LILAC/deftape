@@ -4,6 +4,7 @@
   (:use #:cl #:generix.protocol #:generix.ui #:generix.theme #:generix.canvas)
   (:local-nicknames (#:eng #:deftape.engine)
                     (#:s #:deftape.session)
+                    (#:fnt #:deftape.fonts)
                     (#:spr #:deftape.sprites)
                     (#:win #:generix.windows)
                     (#:session #:generix.session)
@@ -121,17 +122,32 @@
 ;;; Zero-Alloc Studio Hardware Painting Helpers
 ;;; ---------------------------------------------------------------------------
 
-(defun draw-clipped-text (c text x y max-w rgba &key (font :ui-small))
+(defun ui-txt (c text x y rgba &key (role :ui) (px 11) motif-p)
+  "Draw TEXT using the TASCAM Portastudio font suite in SLATE mode, or Generix CADR in MOTIF mode."
+  (if (and motif-p (not (eq role :vfd)))
+      (canvas-draw-text c text x y rgba
+                        :font (case role ((:brand :ui-bold) :ui-bold) (otherwise :ui-small)))
+      (fnt:tascam-draw-text c text x y rgba :role role :px px)))
+
+(defun ui-txt-w (c text &key (role :ui) (px 11) motif-p)
+  (if (and motif-p (not (eq role :vfd)))
+      (canvas-measure-text c text :font (case role ((:brand :ui-bold) :ui-bold) (otherwise :ui-small)))
+      (fnt:tascam-measure-text c text :role role :px px)))
+
+(defun draw-clipped-text (c text x y max-w rgba &key (role :ui) (px 11) motif-p)
   "Draw TEXT clipped cleanly to MAX-W pixels without allocating a substring."
-  (when (and (stringp text) (plusp max-w))
-    (let ((len (length text)))
-      (when (plusp len)
-        (let ((end len))
-          (loop while (and (> end 0)
-                           (> (canvas-measure-text c text :font font :start 0 :end end) max-w))
-                do (decf end))
-          (when (> end 0)
-            (canvas-draw-text c text x y rgba :font font :start 0 :end end)))))))
+  (if (and motif-p (not (eq role :vfd)))
+      (let ((font (case role ((:brand :ui-bold) :ui-bold) (otherwise :ui-small))))
+        (when (and (stringp text) (plusp max-w))
+          (let ((len (length text)))
+            (when (plusp len)
+              (let ((end len))
+                (loop while (and (> end 0)
+                                 (> (canvas-measure-text c text :font font :start 0 :end end) max-w))
+                      do (decf end))
+                (when (> end 0)
+                  (canvas-draw-text c text x y rgba :font font :start 0 :end end)))))))
+      (fnt:tascam-draw-clipped-text c text x y max-w rgba :role role :px px)))
 
 (defun active-bevel-pair (active-color hi lo)
   (cond
@@ -150,7 +166,7 @@
       (eql rgba +accent-cyan+)))
 
 (defun paint-hw-btn (v c x y w h label active-color fg hi lo base kind
-                     &optional (a1 0) (a2 0) &key (font :ui-small) led-color)
+                     &optional (a1 0) (a2 0) &key (role :ui-bold) (px 11) led-color motif-p)
   "Draw a machined-bevel studio pushbutton with accurate centered label and optional LED pip."
   (let* ((fill (or active-color base))
          (ink (if active-color
@@ -164,7 +180,7 @@
     ;; Optional anti-aliased LED jewel on the left inside the keycap
     (let ((text-x0 x)
           (text-w w))
-      (when (and led-color (>= w 38))
+      (when (and led-color (>= w 48))
         (let ((atlas (view-atlas v))
               (pip-sz 8))
           (canvas-blit-rgba c (spr:led-pip-sprite atlas led-color)
@@ -172,11 +188,10 @@
                             (+ x 5) (+ y (floor (- h pip-sz) 2)) pip-sz pip-sz :linear-p t)
           (incf text-x0 11)
           (decf text-w 11)))
-      (let* ((tw (canvas-measure-text c label :font font))
+      (let* ((tw (ui-txt-w c label :role role :px px :motif-p motif-p))
              (tx (+ text-x0 (max 3 (floor (- text-w tw) 2))))
-             (fh (if (eq font :ui-bold) 13 11))
-             (ty (+ y (max 2 (floor (- h fh) 2)))))
-        (draw-clipped-text c label tx ty (- text-w 4) ink :font font)))
+             (ty (+ y (max 2 (floor (- h (+ px 2)) 2)))))
+        (draw-clipped-text c label tx ty (- text-w 4) ink :role role :px px :motif-p motif-p)))
     (push-hit v x y w h kind a1 a2)))
 
 (defun paint-transport-key (v c x y w h glyph-kind active-color hi lo base kind)
@@ -204,7 +219,7 @@
                         spr:+glyph-w+ spr:+glyph-h+ gx gy gw gh :linear-p t))
     (push-hit v x y w h kind 0 0)))
 
-(defun paint-knob (v c cx cy size val knob-kind ink label hit-kind idx)
+(defun paint-knob (v c cx cy size val knob-kind ink label hit-kind idx &optional motif-p)
   "Blit a 2x supersampled anti-aliased rotary knob sprite with crisp silkscreen label."
   (let* ((atlas (view-atlas v))
          (half (floor size 2))
@@ -213,10 +228,10 @@
     (canvas-blit-rgba c (spr:knob-sprite atlas knob-kind val)
                       spr:+knob-tex-size+ spr:+knob-tex-size+
                       kx ky size size :linear-p t)
-    (let* ((tw (canvas-measure-text c label :font :ui-small))
+    (let* ((tw (ui-txt-w c label :role :ui-bold :px 10 :motif-p motif-p))
            (lx (- cx (floor tw 2)))
            (ly (+ ky size 1)))
-      (canvas-draw-text c label lx ly ink :font :ui-small))
+      (ui-txt c label lx ly ink :role :ui-bold :px 10 :motif-p motif-p))
     (push-hit v (- kx 2) (- ky 2) (+ size 4) (+ size 15) hit-kind idx)))
 
 (defun paint-led-meter (c x y w h level peak-hold)
@@ -349,7 +364,7 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
                                                         (t #x2A3544FF)))
       (canvas-blit-rgba c (spr:led-pip-sprite atlas pip-col) spr:+pip-size+ spr:+pip-size+
                         (+ px 4) (+ py 4) 9 9 :linear-p t)
-      (canvas-draw-text c txt (+ px 16) (+ py 3) txt-col :font :ui-small))))
+      (ui-txt c txt (+ px 16) (+ py 3) txt-col :role :ui-bold :px 10))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Zone A: Permanent 36-Channel Top Tape Bridge
@@ -369,15 +384,15 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
     (canvas-fill-rect c (+ x 2) (+ y 2) (- leg-w 2) (- h 4) #x111720FF)
     (canvas-draw-groove c (+ x leg-w) (+ y 4) (- h 8) :orientation :vertical
                         :hi-rgba #x2D3949FF :lo-rgba #x070A0EFF)
-    (canvas-draw-text c "TAPE BRIDGE" (+ x 10) (+ y 8) +vfd-cyan+ :font :ui-bold)
-    (canvas-draw-text c "36 CH OVERVIEW" (+ x 10) (+ y 24) +slate-dim+ :font :ui-small)
-    (canvas-draw-text c "Click bank to jump" (+ x 10) (+ y 38) +slate-muted+ :font :ui-small)
+    (ui-txt c "TAPE BRIDGE" (+ x 8) (+ y 7) +vfd-cyan+ :role :brand :px 9)
+    (ui-txt c "36 CH OVERVIEW" (+ x 8) (+ y 23) +slate-dim+ :role :ui-bold :px 10)
+    (ui-txt c "Click bank to jump" (+ x 8) (+ y 37) +slate-muted+ :role :ui :px 10)
     ;; Anti-aliased ARM LED legend + VIEW indicator
     (canvas-blit-rgba c (spr:led-pip-sprite atlas :red) spr:+pip-size+ spr:+pip-size+
-                      (+ x 9) (+ y h -17) 9 9 :linear-p t)
-    (canvas-draw-text c "ARM" (+ x 20) (+ y h -18) +accent-red-hi+ :font :ui-small)
-    (canvas-fill-rect c (+ x 56) (+ y h -14) 8 3 +vfd-cyan+)
-    (canvas-draw-text c "VIEW" (+ x 67) (+ y h -18) +vfd-cyan+ :font :ui-small)
+                      (+ x 8) (+ y h -17) 9 9 :linear-p t)
+    (ui-txt c "ARM" (+ x 19) (+ y h -18) +accent-red-hi+ :role :ui-bold :px 10)
+    (canvas-fill-rect c (+ x 54) (+ y h -14) 8 3 +vfd-cyan+)
+    (ui-txt c "VIEW" (+ x 65) (+ y h -18) +vfd-cyan+ :role :ui-bold :px 10)
 
     ;; 5 Bank Frames: Analog 1-8, 9-16, ADAT 1, ADAT 2, PW Apps (36 total)
     (let* ((gap 6)
@@ -402,7 +417,7 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
           (canvas-fill-rect c (+ gx 1) (+ y 5) (- gw 2) 14 (if active-bank #x1B333AFF #x171E28FF))
           (canvas-stroke-rect c gx (+ y 4) gw (- h 8) 1 (if active-bank +vfd-cyan+ #x283444FF))
           (draw-clipped-text c blbl (+ gx 5) (+ y 6) (- gw 8)
-                             (if active-bank +vfd-cyan+ bcol) :font :ui-small)
+                             (if active-bank +vfd-cyan+ bcol) :role :ui-bold :px 10)
 
           (let ((cw (max 4 (floor (- gw 8) cnt)))
                 (bar-top (+ y 24))
@@ -478,15 +493,16 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
              (num-w (if st-p 42 26)))
         (canvas-fill-rect c (+ x 5) ry num-w 16 +slate-well+)
         (canvas-stroke-rect c (+ x 5) ry num-w 16 1 (if st-p #x235264FF #x303C4CFF))
-        (canvas-draw-text c num-txt (+ x 9) (+ ry 2)
-                          (if st-p +accent-cyan+ +accent-amber+) :font :mono-bold))
+        (ui-txt c num-txt (+ x 9) (+ ry 2)
+                (if st-p +accent-cyan+ +accent-amber+) :role :ui-bold :px 11 :motif-p motif-p))
       (when (and (evenp idx) (< (1+ idx) eng:+max-tracks+))
         (paint-hw-btn v c (+ x w -28) ry 23 16 (if st-p "ST" "M")
-                      (when st-p +accent-cyan+) ink hi lo btn-base :stereo-link idx 0 :font :ui-small))
+                      (when st-p +accent-cyan+) ink hi lo btn-base :stereo-link idx 0
+                      :role :ui-bold :px 10 :motif-p motif-p))
 
-      ;; Row 2: Track name in clean proportional studio silkscreen (:ui-bold)
+      ;; Row 2: Track name in clean geometric studio silkscreen
       (incf ry 20)
-      (draw-clipped-text c (s:track-state-name tr) (+ x 6) ry (- w 12) ink :font :ui-bold)
+      (draw-clipped-text c (s:track-state-name tr) (+ x 6) ry (- w 12) ink :role :ui-bold :px 13 :motif-p motif-p)
 
       ;; Row 3: Clickable PipeWire / 16Rig Source Jack Pill with colored status pip
       (incf ry 18)
@@ -507,7 +523,8 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
         (canvas-stroke-rect c (+ x 5) ry (- w 10) 18 1 #x303D4FFF)
         (canvas-blit-rgba c (spr:led-pip-sprite atlas pip-col) spr:+pip-size+ spr:+pip-size+
                           (+ x 8) (+ ry 5) 8 8 :linear-p t)
-        (draw-clipped-text c (s:track-state-source-label tr) (+ x 18) (+ ry 3) (- w 26) sfg :font :ui-small)
+        (draw-clipped-text c (s:track-state-source-label tr) (+ x 18) (+ ry 3) (- w 26) sfg
+                           :role :ui :px 10 :motif-p motif-p)
         (push-hit v (+ x 5) ry (- w 10) 18 :cycle-src idx))
 
       ;; Subtle etched divider groove above rotary pots
@@ -519,17 +536,17 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
       (if compact-p
           (let ((cx (+ x (floor w 2)))
                 (ksz 28))
-            (paint-knob v c cx (+ ry 14) ksz (s:track-state-trim tr) :trim dim "TRM" :knob-trim idx)
+            (paint-knob v c cx (+ ry 14) ksz (s:track-state-trim tr) :trim dim "TRM" :knob-trim idx motif-p)
             (incf ry 42)
             (paint-knob v c cx (+ ry 14) ksz (* 0.5f0 (+ 1.0f0 (s:track-state-pan tr))) :pan dim
-                        (if st-p "BAL" "PAN") :knob-pan idx)
+                        (if st-p "BAL" "PAN") :knob-pan idx motif-p)
             (incf ry 42))
           (let* ((ksz (min 36 (max 28 (floor (- w 14) 2))))
                  (k1 (+ x (floor w 4) 3))
                  (k2 (+ x (floor (* 3 w) 4) -3)))
-            (paint-knob v c k1 (+ ry (floor ksz 2)) ksz (s:track-state-trim tr) :trim dim "TRIM" :knob-trim idx)
+            (paint-knob v c k1 (+ ry (floor ksz 2)) ksz (s:track-state-trim tr) :trim dim "TRIM" :knob-trim idx motif-p)
             (paint-knob v c k2 (+ ry (floor ksz 2)) ksz (* 0.5f0 (+ 1.0f0 (s:track-state-pan tr))) :pan dim
-                        (if st-p "BAL" "PAN") :knob-pan idx)
+                        (if st-p "BAL" "PAN") :knob-pan idx motif-p)
             (incf ry (+ ksz 18))))
 
       ;; Row 5: Machined Tactile Switches (ARM / MON / M / S)
@@ -538,12 +555,14 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
              (x1 (+ x 5))
              (x2 (+ x1 bw 3)))
         (paint-hw-btn v c x1 ry bw bh "ARM" (when armed +accent-red+) ink hi lo btn-base :arm idx 0
-                      :led-color (if armed :red :off))
+                      :role :ui-bold :px 10 :led-color (if armed :red :off) :motif-p motif-p)
         (paint-hw-btn v c x2 ry bw bh "MON" (when (s:track-state-mon-p tr) +accent-cyan+) ink hi lo btn-base :mon idx 0
-                      :led-color (if (s:track-state-mon-p tr) :cyan :off))
+                      :role :ui-bold :px 10 :led-color (if (s:track-state-mon-p tr) :cyan :off) :motif-p motif-p)
         (incf ry (+ bh 4))
-        (paint-hw-btn v c x1 ry bw bh "M" (when (s:track-state-mute-p tr) +accent-amber+) ink hi lo btn-base :mute idx 0)
-        (paint-hw-btn v c x2 ry bw bh "S" (when (s:track-state-solo-p tr) +accent-green+) ink hi lo btn-base :solo idx 0)
+        (paint-hw-btn v c x1 ry bw bh "M" (when (s:track-state-mute-p tr) +accent-amber+) ink hi lo btn-base :mute idx 0
+                      :role :ui-bold :px 10 :motif-p motif-p)
+        (paint-hw-btn v c x2 ry bw bh "S" (when (s:track-state-solo-p tr) +accent-green+) ink hi lo btn-base :solo idx 0
+                      :role :ui-bold :px 10 :motif-p motif-p)
         (incf ry (+ bh 7)))
 
       ;; Etched divider above fader bay
@@ -598,48 +617,55 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
       (canvas-blit-rgba c scr spr:+screw-size+ spr:+screw-size+ (+ x 4) (+ y h -12) 8 8 :linear-p t)
       (canvas-blit-rgba c scr spr:+screw-size+ spr:+screw-size+ (+ x w -12) (+ y h -12) 8 8 :linear-p t))
 
-    ;; Header Silkscreen + Armed Tally Pip
-    (canvas-draw-text c "PORTASTUDIO 3240" (+ ix 6) (- cy 1) (if motif-p ink +vfd-cyan+) :font +title-font+)
+    ;; Header Silkscreen (TASCAM Michroma Eurostile Badge) + Armed Tally Pip
+    (ui-txt c "PORTASTUDIO 3240" (+ ix 6) (- cy 1) (if motif-p ink +vfd-cyan+) :role :brand :px 11 :motif-p motif-p)
     (let* ((atxt (s:session-armed-text reel))
-           (aw (canvas-measure-text c atxt :font :mono-small))
+           (aw (ui-txt-w c atxt :role :ui-bold :px 10 :motif-p motif-p))
            (ax (+ ix iw -4 (- aw)))
            (any-armed (plusp (s::session-last-armed-count reel))))
       (canvas-blit-rgba c (spr:led-pip-sprite atlas (if any-armed :red :off))
                         spr:+pip-size+ spr:+pip-size+ (- ax 12) (+ cy 2) 9 9 :linear-p t)
-      (canvas-draw-text c atxt ax (+ cy 1) (if any-armed +accent-red-hi+ dim) :font :mono-small))
+      (ui-txt c atxt ax (+ cy 1) (if any-armed +accent-red-hi+ dim) :role :ui-bold :px 10 :motif-p motif-p))
     (incf cy 21)
 
     ;; Smoked-Glass Spinning Tape Reels Window
     (paint-reels v c ix cy iw 92 (s:session-reel-angle reel) playing recording)
     (incf cy 98)
 
-    ;; Vacuum Fluorescent Display (VFD) Tape Counter (true 24px bold FreeType digits)
+    ;; Vacuum Fluorescent Display (VFD) Tape Counter (Authentic 7-segment DSEG7 + ghost segments!)
     (canvas-fill-machined-bevel c ix cy iw 48 +slate-vfd-well+ #x3B4758FF #x04070AFF
                                 :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
     ;; Subtle glass specular highlight across upper edge of VFD
     (canvas-fill-rect c (+ ix 3) (+ cy 3) (- iw 6) 8 #x0D1920FF)
-    (canvas-draw-text c (s:session-vfd-text reel) (+ ix 11) (+ cy 10)
-                      (if recording +accent-red-hi+ +vfd-cyan+) :font +vfd-font+)
+    ;; Faint unlit phosphor ghost segments behind glowing active VFD digits
+    (ui-txt c "88:88:88.8" (+ ix 11) (+ cy 12)
+            (if recording #x2A1015FF #x0E2429FF) :role :vfd :px 21)
+    (ui-txt c (s:session-vfd-text reel) (+ ix 11) (+ cy 12)
+            (if recording +accent-red-hi+ +vfd-cyan+) :role :vfd :px 21)
     (let ((tk (s:active-take reel)))
       (when tk
         (let* ((lbl (s:take-entry-label tk))
-               (lw (canvas-measure-text c lbl :font :ui-small))
+               (lw (ui-txt-w c lbl :role :ui-bold :px 10))
                (px (+ ix iw -9 (- lw) -10)))
           (canvas-fill-rect c px (+ cy 7) (+ lw 10) 15 #x132229FF)
           (canvas-stroke-rect c px (+ cy 7) (+ lw 10) 15 1 #x23444EFF)
-          (canvas-draw-text c lbl (+ px 5) (+ cy 9) +accent-amber-hi+ :font :ui-small))))
+          (ui-txt c lbl (+ px 5) (+ cy 9) +accent-amber-hi+ :role :ui-bold :px 10))))
     (let* ((fmt "48kHz · 32f")
-           (fw (canvas-measure-text c fmt :font :mono-small)))
-      (canvas-draw-text c fmt (+ ix iw -9 (- fw)) (+ cy 29) +vfd-dim+ :font :mono-small))
+           (fw (ui-txt-w c fmt :role :ui :px 10)))
+      (ui-txt c fmt (+ ix iw -9 (- fw)) (+ cy 29) +vfd-dim+ :role :ui :px 10))
     (incf cy 54)
 
     ;; Locators (MEMO 1 / MEMO 2)
     (let* ((half (floor (- iw 6) 2))
            (go-w (- half 34)))
-      (paint-hw-btn v c ix cy go-w 21 "MEMO 1" nil ink hi lo btn-base :goto-memo 1)
-      (paint-hw-btn v c (+ ix go-w 2) cy 32 21 "SET" nil dim hi lo btn-base :set-memo 1)
-      (paint-hw-btn v c (+ ix half 6) cy go-w 21 "MEMO 2" nil ink hi lo btn-base :goto-memo 2)
-      (paint-hw-btn v c (+ ix half 6 go-w 2) cy 32 21 "SET" nil dim hi lo btn-base :set-memo 2))
+      (paint-hw-btn v c ix cy go-w 21 "MEMO 1" nil ink hi lo btn-base :goto-memo 1 0
+                    :role :ui-bold :px 10 :motif-p motif-p)
+      (paint-hw-btn v c (+ ix go-w 2) cy 32 21 "SET" nil dim hi lo btn-base :set-memo 1 0
+                    :role :ui-bold :px 10 :motif-p motif-p)
+      (paint-hw-btn v c (+ ix half 6) cy go-w 21 "MEMO 2" nil ink hi lo btn-base :goto-memo 2 0
+                    :role :ui-bold :px 10 :motif-p motif-p)
+      (paint-hw-btn v c (+ ix half 6 go-w 2) cy 32 21 "SET" nil dim hi lo btn-base :set-memo 2 0
+                    :role :ui-bold :px 10 :motif-p motif-p))
     (incf cy 27)
 
     ;; Chunky Tactile Transport Deck with Anti-Aliased Vector Icons
@@ -662,11 +688,12 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
     (incf cy 7)
 
     ;; Full-Take Reel Shelf
-    (canvas-draw-text c "FULL-TAKE REELS" ix (+ cy 2) dim :font :ui-bold)
+    (ui-txt c "FULL-TAKE REELS" ix (+ cy 2) dim :role :brand :px 9 :motif-p motif-p)
     (paint-hw-btn v c (+ ix iw -90) (- cy 1) 43 19 "STAR"
                   (when (and (s:active-take reel) (s:take-entry-starred-p (s:active-take reel))) +accent-amber+)
-                  ink hi lo btn-base :star-take)
-    (paint-hw-btn v c (+ ix iw -43) (- cy 1) 43 19 "+NEW" nil +accent-green-hi+ hi lo btn-base :new-take)
+                  ink hi lo btn-base :star-take 0 0 :role :ui-bold :px 10 :motif-p motif-p)
+    (paint-hw-btn v c (+ ix iw -43) (- cy 1) 43 19 "+NEW" nil +accent-green-hi+ hi lo btn-base :new-take 0 0
+                  :role :ui-bold :px 10 :motif-p motif-p)
     (incf cy 23)
     (let ((tx ix)
           (row-y cy)
@@ -675,7 +702,7 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
         (let* ((lbl (s:take-entry-label tk))
                (act (= (s:take-entry-id tk) active-id))
                (star-p (s:take-entry-starred-p tk))
-               (tw (canvas-measure-text c lbl :font :ui-small))
+               (tw (ui-txt-w c lbl :role :ui-bold :px 10 :motif-p motif-p))
                (chip-w (+ 16 tw (if star-p 12 0))))
           (when (> (+ tx chip-w) (+ ix iw))
             (setf tx ix)
@@ -683,7 +710,8 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
           (when (< row-y (+ cy 48))
             (paint-hw-btn v c tx row-y chip-w 20 lbl
                           (when act +accent-amber+)
-                          ink hi lo btn-base :select-take (s:take-entry-id tk))
+                          ink hi lo btn-base :select-take (s:take-entry-id tk) 0
+                          :role :ui-bold :px 10 :motif-p motif-p)
             (when star-p
               (canvas-blit-rgba c (spr:star-sprite atlas act) spr:+pip-size+ spr:+pip-size+
                                 (+ tx chip-w -14) (+ row-y 5) 10 10 :linear-p t))
@@ -697,7 +725,7 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
       (decf rem-h 7)
       ;; Left column: Crimson Master fader + Dual L/R meters
       (let ((fader-h (max 56 (- rem-h 36))))
-        (canvas-draw-text c "MASTER" (+ ix 2) cy dim :font :ui-bold)
+        (ui-txt c "MASTER" (+ ix 1) cy dim :role :brand :px 9 :motif-p motif-p)
         (paint-fader v c ix (+ cy 16) 28 fader-h (s:session-master-gain reel) t motif-p :master-fader 0)
         (paint-led-meter c (+ ix 33) (+ cy 16) 10 fader-h (s:session-master-peak-l reel) (s:session-master-peak-l reel))
         (paint-led-meter c (+ ix 45) (+ cy 16) 10 fader-h (s:session-master-peak-r reel) (s:session-master-peak-r reel))
@@ -712,27 +740,32 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
              (rw (- iw 64))
              (bw (floor (- rw 4) 2)))
         (paint-hw-btn v c rx cy bw 21 "DIM -18" (when (s:session-master-dim-p reel) +accent-amber+)
-                      ink hi lo btn-base :master-dim)
+                      ink hi lo btn-base :master-dim 0 0 :role :ui-bold :px 10 :motif-p motif-p)
         (paint-hw-btn v c (+ rx bw 4) cy (- rw bw 4) 21 "MONO" (when (s:session-master-mono-p reel) +accent-blue+)
-                      ink hi lo btn-base :master-mono)
+                      ink hi lo btn-base :master-mono 0 0 :role :ui-bold :px 10 :motif-p motif-p)
 
         ;; Clickable Output Sink selector with green status jewel
         (canvas-fill-machined-bevel c rx (+ cy 26) rw 22 +slate-well+ #x3B4758FF #x070A0EFF
                                     :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
         (canvas-blit-rgba c (spr:led-pip-sprite atlas :green) spr:+pip-size+ spr:+pip-size+
                           (+ rx 5) (+ cy 33) 8 8 :linear-p t)
-        (draw-clipped-text c (s:session-sink-line reel) (+ rx 16) (+ cy 31) (- rw 24) +accent-green-hi+ :font :ui-small)
+        (draw-clipped-text c (s:session-sink-line reel) (+ rx 16) (+ cy 31) (- rw 24) +accent-green-hi+
+                           :role :ui :px 10 :motif-p motif-p)
         (push-hit v rx (+ cy 26) rw 22 :cycle-sink)
 
         ;; Sunken Engine Telemetry LCD
         (canvas-fill-machined-bevel c rx (+ cy 53) rw 38 +slate-vfd-well+ #x3B4758FF #x070A0EFF
                                     :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
-        (draw-clipped-text c (s:session-status-line reel) (+ rx 7) (+ cy 58) (- rw 14) +slate-ink+ :font :ui-small)
-        (draw-clipped-text c (s:session-rate-text reel) (+ rx 7) (+ cy 74) (- rw 14) +vfd-cyan+ :font :mono-small)
+        (draw-clipped-text c (s:session-status-line reel) (+ rx 7) (+ cy 58) (- rw 14) +slate-ink+
+                           :role :ui :px 10 :motif-p motif-p)
+        (draw-clipped-text c (s:session-rate-text reel) (+ rx 7) (+ cy 74) (- rw 14) +vfd-cyan+
+                           :role :ui-bold :px 10 :motif-p motif-p)
 
         ;; Utility buttons
-        (paint-hw-btn v c rx (+ cy 96) bw 21 "RESCAN RIG" nil ink hi lo btn-base :rescan)
-        (paint-hw-btn v c (+ rx bw 4) (+ cy 96) (- rw bw 4) 21 "RESTART ENG" nil ink hi lo btn-base :restart-eng)))))
+        (paint-hw-btn v c rx (+ cy 96) bw 21 "RESCAN RIG" nil ink hi lo btn-base :rescan 0 0
+                      :role :ui-bold :px 10 :motif-p motif-p)
+        (paint-hw-btn v c (+ rx bw 4) (+ cy 96) (- rw bw 4) 21 "RESTART ENG" nil ink hi lo btn-base :restart-eng 0 0
+                      :role :ui-bold :px 10 :motif-p motif-p)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Retained UI Protocol Implementation
@@ -789,20 +822,22 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
               (let* ((lid (svref +layer-ids+ i))
                      (lbl (if (zerop i) (s:session-active-layer-text reel) (svref +layer-labels+ i)))
                      (is-act (eq layer lid))
-                     (fnt (if is-act :ui-bold :ui-small))
-                     (bw (+ 16 (canvas-measure-text canvas lbl :font fnt)))
+                     (role (if is-act :ui-bold :ui))
+                     (bw (+ 16 (ui-txt-w canvas lbl :role role :px 11 :motif-p motif-p)))
                      (act (when is-act
                             (if (eq lid :active) +vfd-cyan+ +accent-blue+))))
-                (paint-hw-btn v canvas lx ly bw 20 lbl act ink hi lo btn-base :layer i 0 :font fnt)
+                (paint-hw-btn v canvas lx ly bw 20 lbl act ink hi lo btn-base :layer i 0
+                              :role role :px 11 :motif-p motif-p)
                 (incf lx (+ bw 4))))
 
             ;; Right utility toggles
             (let ((rx (+ mix-x mix-w -5)))
               (flet ((rbtn (lbl active-col kind)
-                       (let ((bw (+ 14 (canvas-measure-text canvas lbl :font :ui-small))))
+                       (let ((bw (+ 14 (ui-txt-w canvas lbl :role :ui-bold :px 10 :motif-p motif-p))))
                          (decf rx bw)
                          (when (> rx (+ lx 4))
-                           (paint-hw-btn v canvas rx ly bw 20 lbl active-col ink hi lo btn-base kind))
+                           (paint-hw-btn v canvas rx ly bw 20 lbl active-col ink hi lo btn-base kind 0 0
+                                         :role :ui-bold :px 10 :motif-p motif-p))
                          (decf rx 4))))
                 (rbtn (if motif-p "MOTIF" "SLATE") (when motif-p +accent-cyan+) :toggle-skin)
                 (rbtn (if compact "16-MIX" "8-WIDE") (when compact +accent-blue+) :toggle-density)
@@ -842,7 +877,7 @@ brushed-aluminum NAB reels, steel tape guides, and 3-head assembly."
                                (s:session-toast-text reel)
                                "Space: Play/Stop   ·   R: Rec   ·   0: RTZ   ·   1-6: Layers   ·   D: 8/16-Wide   ·   M: Slate/Motif   ·   Right-Click Knob/Fader: Reset")
                            (+ x 10) (+ fy 5) (- w 20)
-                           (if show-toast +vfd-cyan+ +slate-dim+) :font :ui-small)))
+                           (if show-toast +vfd-cyan+ +slate-dim+) :role :ui :px 10 :motif-p motif-p)))
       (error (e)
         (ignore-errors (s::set-toast reel (format nil "Render err: ~a" e)))))))
 

@@ -17,5 +17,6 @@
   :depends-on ("deftape/core" "generix/base")
   :serial t
   :components
-  ((:file "lisp/sprites")
+  ((:file "lisp/fonts")
+   (:file "lisp/sprites")
    (:file "lisp/window")))
