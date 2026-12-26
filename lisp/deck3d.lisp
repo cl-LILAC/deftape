@@ -31,28 +31,30 @@
 ;;; Raster Surface & Persistent State
 ;;; ---------------------------------------------------------------------------
 
-(defstruct (deck3d (:constructor %make-deck3d))
-  (w 264 :type fixnum)
-  (h 82 :type fixnum)
-  (rgba nil :type u8vec)
-  (depth nil :type i32vec)
-  ;; Camera: eye(0..2) fwd(3..5) right(6..8) up(9..11)
-  (view (make-array 12 :element-type 'f :initial-element 0.0f0) :type fvec)
-  (focal 280.0f0 :type f)
-  (cx 132.0f0 :type f)
-  (cy 41.0f0 :type f)
-  (in (make-array (* +stride+ +max-verts+) :element-type 'f :initial-element 0.0f0) :type fvec)
-  (cut (make-array (* +stride+ +max-verts+) :element-type 'f :initial-element 0.0f0) :type fvec)
-  (vcount 0 :type fixnum)
-  ;; Dirty cache keys so idle frames do 0 work and allocate 0 B
-  (last-angle-q -99999 :type fixnum)
-  (last-engage-q -1 :type fixnum)
-  (last-ratio-q -1 :type fixnum)
-  (last-play -1 :type fixnum)
-  (last-rec -1 :type fixnum))
+(defclass deck3d ()
+  ((w            :initarg :w            :initform 264    :accessor deck3d-w)
+   (h            :initarg :h            :initform 82     :accessor deck3d-h)
+   (rgba         :initarg :rgba         :initform nil    :accessor deck3d-rgba)
+   (depth        :initarg :depth        :initform nil    :accessor deck3d-depth)
+   ;; Camera: eye(0..2) fwd(3..5) right(6..8) up(9..11)
+   (view         :initarg :view         :initform (make-array 12 :element-type 'f :initial-element 0.0f0) :accessor deck3d-view)
+   (focal        :initarg :focal        :initform 280.0f0 :accessor deck3d-focal)
+   (cx           :initarg :cx           :initform 132.0f0 :accessor deck3d-cx)
+   (cy           :initarg :cy           :initform 41.0f0  :accessor deck3d-cy)
+   (in           :initarg :in           :initform (make-array (* +stride+ +max-verts+) :element-type 'f :initial-element 0.0f0) :accessor deck3d-in)
+   (cut          :initarg :cut          :initform (make-array (* +stride+ +max-verts+) :element-type 'f :initial-element 0.0f0) :accessor deck3d-cut)
+   (vcount       :initarg :vcount       :initform 0      :accessor deck3d-vcount)
+   ;; Dirty cache keys so idle frames do 0 work and allocate 0 B
+   (last-angle-q :initarg :last-angle-q :initform -99999 :accessor deck3d-last-angle-q)
+   (last-engage-q :initarg :last-engage-q :initform -1   :accessor deck3d-last-engage-q)
+   (last-ratio-q :initarg :last-ratio-q :initform -1     :accessor deck3d-last-ratio-q)
+   (last-play    :initarg :last-play    :initform -1     :accessor deck3d-last-play)
+   (last-rec     :initarg :last-rec     :initform -1     :accessor deck3d-last-rec))
+  (:documentation "PS1/PS2 software 3D tape bay rasterizer state (CLOS for live hot-reload safety)."))
 
 (defun make-deck3d (&optional (w 264) (h 82))
-  (let ((d (%make-deck3d
+  "Create a DECK3D 3D tape-bay surface of dimensions W x H."
+  (let ((d (make-instance 'deck3d
             :w w :h h
             :rgba (make-array (* 4 w h) :element-type '(unsigned-byte 8) :initial-element 0)
             :depth (make-array (* w h) :element-type '(signed-byte 32) :initial-element 0))))

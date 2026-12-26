@@ -10,7 +10,11 @@
                     (#:win #:generix.windows)
                     (#:session #:generix.session)
                     (#:wm #:generix.tier1))
-  (:export #:open-deftape #:deftape-window #:moving-p))
+  (:export #:open-deftape
+           #:deftape-window
+           #:moving-p
+           #:deftape-package-version
+           #:deftape-package-self-check))
 
 (in-package #:deftape.generix)
 
@@ -61,14 +65,19 @@
 ;;; Pre-allocated Hit-Box Pool (0 B per paint)
 ;;; ---------------------------------------------------------------------------
 
-(defstruct hit-box
-  (x 0 :type fixnum)
-  (y 0 :type fixnum)
-  (w 0 :type fixnum)
-  (h 0 :type fixnum)
-  (kind nil :type symbol)
-  (arg1 0 :type fixnum)
-  (arg2 0 :type fixnum))
+(defclass hit-box ()
+  ((x    :initarg :x    :initform 0   :accessor hit-box-x)
+   (y    :initarg :y    :initform 0   :accessor hit-box-y)
+   (w    :initarg :w    :initform 0   :accessor hit-box-w)
+   (h    :initarg :h    :initform 0   :accessor hit-box-h)
+   (kind :initarg :kind :initform nil :accessor hit-box-kind)
+   (arg1 :initarg :arg1 :initform 0   :accessor hit-box-arg1)
+   (arg2 :initarg :arg2 :initform 0   :accessor hit-box-arg2))
+  (:documentation "Pre-allocated pointer hit-test rectangle (CLOS for live hot-reload safety)."))
+
+(defun make-hit-box (&rest args)
+  "Construct a HIT-BOX instance."
+  (apply #'make-instance 'hit-box args))
 
 (defconstant +max-hits+ 512)
 
@@ -1357,3 +1366,43 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
 (session:register-session-poller :deftape 'poll)
 (session:register-session-high-rate-hook :deftape 'moving-p)
+
+;;; ---------------------------------------------------------------------------
+;;; Tier 2 Herbarium Live Package Metadata & Isolated Worker Self-Check
+;;; ---------------------------------------------------------------------------
+
+(defun deftape-package-version ()
+  "Return the active DEFTAPE Tier 2 package SemVer string."
+  "0.1.0")
+
+(defun deftape-package-self-check ()
+  "Headlessly verify DEFTAPE UI instantiation, PS1/PS2 3D deck rendering, sprite atlas,
+source discovery, and VFD formatting inside an isolated Tier 2 worker."
+  (let* ((reel (s:make-headless-reel "self-check"))
+         (atlas (spr:ensure-sprite-atlas))
+         (deck (d3:make-deck3d 264 82))
+         (v (make-instance 'portastudio-view :reel reel :atlas atlas :deck3d deck))
+         (app (make-instance 'deftape-app :view v))
+         (root (ui-app-root app))
+         (theme (active-theme))
+         (canvas (make-rgba-canvas 1280 720))
+         (src-root (eng:find-source-root)))
+    (unwind-protect
+         (progn
+           (ui-attach root v)
+           (ui-layout root 0 0 1280 720)
+           (ui-render v canvas theme root)
+           (let ((ok (and (typep app 'deftape-app)
+                          (> (view-hit-count v) 40)
+                          (not (null src-root))
+                          (string= (s:session-vfd-text reel) "00:00:00.0"))))
+             (unless ok
+               (error "DEFTAPE self-check invariant failed (hits=~d src-root=~s)"
+                      (view-hit-count v) src-root))
+             (list :ok t
+                   :app :deftape
+                   :version (deftape-package-version)
+                   :hit-count (view-hit-count v)
+                   :fonts-ready (and (fnt:fonts-ready-p) t)
+                   :source-root (namestring src-root))))
+      (ignore-errors (destroy-rgba-canvas canvas)))))

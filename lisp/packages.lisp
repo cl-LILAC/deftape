@@ -11,6 +11,8 @@
    #:+src-hw-loopback+
    #:+src-pw-app+
    #:*library-path*
+   #:find-source-root
+   #:ensure-built-daemon
    #:load-engine-library
    #:engine-create
    #:engine-destroy
@@ -200,4 +202,5 @@
    #:clip-count
    #:gain-to-db-string
    #:frames-to-vfd-into
-   #:session-moving-p))
+   #:session-moving-p
+   #:make-headless-reel))

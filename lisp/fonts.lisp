@@ -19,14 +19,26 @@
 (defvar *face-cache* (make-hash-table :test #'eql)
   "Cache mapping (logior (ash role-code 16) phys-px) -> FreeType handle SAP.")
 
+(defvar *font-root-hint*
+  (when (or *compile-file-truename* *load-truename*)
+    (let ((base (make-pathname :name nil :type nil
+                               :defaults (or *load-truename* *compile-file-truename*))))
+      (merge-pathnames "../assets/fonts/" base)))
+  "Compile/load-time fallback hint for DEFTAPE bundled font directory.")
+
 (defun resolve-font-dir ()
-  (or *font-dir*
-      (let* ((sys (asdf:find-system "deftape" nil))
-             (root (and sys (asdf:system-source-directory sys))))
-        (when root
-          (let ((dir (merge-pathnames "assets/fonts/" root)))
-            (when (probe-file (merge-pathnames "Michroma-Regular.ttf" dir))
-              (setf *font-dir* (namestring dir))))))))
+  "Resolve the bundled assets/fonts/ directory across Tier 2, ASDF, and play-live."
+  (or (when (and *font-dir* (probe-file (merge-pathnames "Michroma-Regular.ttf" *font-dir*)))
+        *font-dir*)
+      (loop for sys-name in '("generix-pkg-deftape" "deftape/generix" "deftape")
+            for sys = (ignore-errors (asdf:find-system sys-name nil))
+            for root = (and sys (asdf:system-source-directory sys))
+            for dir = (and root (merge-pathnames "assets/fonts/" root))
+            when (and dir (probe-file (merge-pathnames "Michroma-Regular.ttf" dir)))
+              do (return (setf *font-dir* (namestring (truename dir)))))
+      (when (and *font-root-hint*
+                 (probe-file (merge-pathnames "Michroma-Regular.ttf" *font-root-hint*)))
+        (setf *font-dir* (namestring (truename *font-root-hint*))))))
 
 (defun role-code (role)
   (case role

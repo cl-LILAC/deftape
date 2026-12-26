@@ -22,28 +22,161 @@
 (defvar *library-path* nil
   "Path to the deftape-engined binary (name retained for launcher compatibility).")
 
-(defstruct engine-client
-  (process nil)
-  (socket nil)
-  (stream nil)
-  (sock-path "" :type string)
-  (shm-path "" :type string)
-  (shm-fd -1 :type fixnum)
-  (shm-sap nil)
-  (shared-p nil :type boolean)
-  (pipewire-p t :type boolean)
-  (daemon-pid 0 :type fixnum))
+(defclass engine-client ()
+  ((process    :initarg :process    :initform nil :accessor engine-client-process)
+   (socket     :initarg :socket     :initform nil :accessor engine-client-socket)
+   (stream     :initarg :stream     :initform nil :accessor engine-client-stream)
+   (sock-path  :initarg :sock-path  :initform ""  :accessor engine-client-sock-path)
+   (shm-path   :initarg :shm-path   :initform ""  :accessor engine-client-shm-path)
+   (shm-fd     :initarg :shm-fd     :initform -1  :accessor engine-client-shm-fd)
+   (shm-sap    :initarg :shm-sap    :initform nil :accessor engine-client-shm-sap)
+   (shared-p   :initarg :shared-p   :initform nil :accessor engine-client-shared-p)
+   (pipewire-p :initarg :pipewire-p :initform t   :accessor engine-client-pipewire-p)
+   (daemon-pid :initarg :daemon-pid :initform 0   :accessor engine-client-daemon-pid))
+  (:documentation "Client handle for an out-of-process deftape-engined instance."))
+
+(defun make-engine-client (&rest args)
+  "Construct an ENGINE-CLIENT instance."
+  (apply #'make-instance 'engine-client args))
+
+(defvar *source-root-hint*
+  (when (or *compile-file-truename* *load-truename*)
+    (let ((base (make-pathname :name nil :type nil
+                               :defaults (or *load-truename* *compile-file-truename*))))
+      (merge-pathnames "../" base)))
+  "Compile/load-time fallback hint for DEFTAPE source directory.")
+
+(defun find-source-root ()
+  "Locate the DEFTAPE source directory (containing c/ and assets/fonts/) across Tier 2, ASDF, and play-live."
+  (flet ((valid-root-p (dir)
+           (when dir
+             (let ((p (uiop:ensure-directory-pathname dir)))
+               (when (probe-file (merge-pathnames "c/deftape_engined.c" p))
+                 (truename p))))))
+    (or (loop for sys-name in '("generix-pkg-deftape" "deftape/core" "deftape")
+              for sys = (ignore-errors (asdf:find-system sys-name nil))
+              for dir = (and sys (asdf:system-source-directory sys))
+              for ok = (valid-root-p dir)
+              when ok return ok)
+        (valid-root-p *source-root-hint*)
+        (valid-root-p (uiop:getcwd)))))
+
+(defun fnv1a-update-file (hash path)
+  "Update 64-bit FNV-1a HASH with all bytes of PATH."
+  (declare (type (unsigned-byte 64) hash))
+  (let ((h hash)
+        (buf (make-array 8192 :element-type '(unsigned-byte 8))))
+    (with-open-file (in path :direction :input :element-type '(unsigned-byte 8))
+      (loop for n = (read-sequence buf in)
+            while (plusp n) do
+              (dotimes (i n)
+                (setf h (logand #xffffffffffffffff
+                                (* (logxor h (aref buf i)) #x100000001b3))))))
+    h))
+
+(defun c-sources-fingerprint (root)
+  "Compute a deterministic hex fingerprint of DEFTAPE's C engine sources and host arch."
+  (let ((h #xcbf29ce484222325)
+        (arch (string-downcase (substitute #\- #\Space (or (machine-type) "unknown")))))
+    (dolist (rel '("c/deftape_engine.h" "c/deftape_shm.h"
+                   "c/deftape_engine.c" "c/deftape_engined.c"))
+      (let ((p (merge-pathnames rel root)))
+        (when (probe-file p)
+          (setf h (fnv1a-update-file h p)))))
+    (format nil "~a-~16,'0x" arch h)))
+
+(defun cache-root-dir ()
+  "Return DEFTAPE's user cache directory (~/.cache/deftape/)."
+  (let* ((xdg (sb-ext:posix-getenv "XDG_CACHE_HOME"))
+         (base (if (and xdg (plusp (length xdg)))
+                   (uiop:ensure-directory-pathname xdg)
+                   (merge-pathnames ".cache/" (user-homedir-pathname)))))
+    (merge-pathnames "deftape/" base)))
+
+(defun run-shell-capture (cmd)
+  "Run CMD via /bin/sh -c and return (VALUES exit-code output-string)."
+  (let* ((out (make-string-output-stream))
+         (proc (sb-ext:run-program "/bin/sh" (list "-c" cmd)
+                                   :wait t :output out :error out)))
+    (values (sb-ext:process-exit-code proc) (get-output-stream-string out))))
+
+(defun split-ws-args (str)
+  "Split whitespace-separated compiler flags from STR into a list of non-empty strings."
+  (let ((res '()) (i 0) (len (length str)))
+    (loop while (< i len) do
+      (loop while (and (< i len) (member (char str i) '(#\Space #\Tab #\Newline #\Return)))
+            do (incf i))
+      (let ((start i))
+        (loop while (and (< i len) (not (member (char str i) '(#\Space #\Tab #\Newline #\Return))))
+              do (incf i))
+        (when (> i start)
+          (push (subseq str start i) res))))
+    (nreverse res)))
+
+(defun pipewire-cc-flags ()
+  "Return (VALUES cflags-list libs-list) for libpipewire-0.3 via pkg-config or standard fallback."
+  (multiple-value-bind (rc1 cflags) (run-shell-capture "pkg-config --cflags libpipewire-0.3")
+    (multiple-value-bind (rc2 libs) (run-shell-capture "pkg-config --libs libpipewire-0.3")
+      (if (and (zerop rc1) (zerop rc2) (plusp (length (string-trim '(#\Space #\Newline) cflags))))
+          (values (split-ws-args cflags) (split-ws-args libs))
+          (values (list "-I/usr/include/pipewire-0.3" "-I/usr/include/spa-0.2" "-D_REENTRANT")
+                  (list "-lpipewire-0.3"))))))
+
+(defun ensure-built-daemon (&optional root-override)
+  "Dynamically compile and cache libdeftape_engine.so + deftape-engined under ~/.cache/deftape/
+for the current architecture and C source revision. Reuses existing cached binaries immediately."
+  (let ((root (or (and root-override (uiop:ensure-directory-pathname root-override))
+                  (find-source-root))))
+    (unless root
+      (error "Cannot build deftape-engined: C sources (c/deftape_engined.c) not found."))
+    (let* ((fp (c-sources-fingerprint root))
+           (dir (merge-pathnames (format nil "engined-~a/" fp) (cache-root-dir)))
+           (so-path (namestring (merge-pathnames "libdeftape_engine.so" dir)))
+           (bin-path (namestring (merge-pathnames "deftape-engined" dir))))
+      (when (and (probe-file bin-path) (probe-file so-path))
+        (return-from ensure-built-daemon (namestring (truename bin-path))))
+      (ensure-directories-exist dir)
+      (multiple-value-bind (pw-cflags pw-libs) (pipewire-cc-flags)
+        (let* ((pid (sb-posix:getpid))
+               (so-tmp (format nil "~a.tmp.~d" so-path pid))
+               (bin-tmp (format nil "~a.tmp.~d" bin-path pid))
+               (eng-c (namestring (merge-pathnames "c/deftape_engine.c" root)))
+               (dae-c (namestring (merge-pathnames "c/deftape_engined.c" root)))
+               (base-flags (append (list "-std=c11" "-O2" "-fPIC"
+                                         "-fno-strict-aliasing" "-fno-strict-overflow")
+                                   pw-cflags))
+               (so-args (append base-flags
+                                (list "-shared" "-Wl,-Bsymbolic" "-o" so-tmp eng-c)
+                                pw-libs (list "-lm" "-lpthread")))
+               (bin-args (append base-flags
+                                 (list "-o" bin-tmp dae-c
+                                       (format nil "-L~a" (string-right-trim "/" (namestring dir)))
+                                       "-ldeftape_engine"
+                                       "-Wl,-rpath,$ORIGIN")
+                                 pw-libs (list "-lm" "-lpthread"))))
+          (flet ((invoke-cc (args label)
+                   (let* ((log (make-string-output-stream))
+                          (p (sb-ext:run-program "cc" args :search t :wait t
+                                                           :output log :error log)))
+                     (unless (zerop (sb-ext:process-exit-code p))
+                       (ignore-errors (delete-file so-tmp))
+                       (ignore-errors (delete-file bin-tmp))
+                       (error "Failed to compile ~a via cc:~%~a"
+                              label (get-output-stream-string log))))))
+            (invoke-cc so-args "libdeftape_engine.so")
+            (sb-posix:rename so-tmp so-path)
+            (invoke-cc bin-args "deftape-engined")
+            (sb-posix:rename bin-tmp bin-path))))
+      (namestring (truename bin-path)))))
 
 (defun default-daemon-candidates ()
   (let ((cands '()))
     (when *library-path* (push *library-path* cands))
     (let ((env (sb-ext:posix-getenv "DEFTAPE_ENGINED")))
       (when (and env (plusp (length env))) (push env cands)))
-    (let ((sys (ignore-errors (asdf:find-system "deftape/core" nil))))
-      (when sys
-        (push (namestring (merge-pathnames "build/deftape-engined"
-                                           (asdf:system-source-directory sys)))
-              cands)))
+    (let ((root (find-source-root)))
+      (when root
+        (push (namestring (merge-pathnames "build/deftape-engined" root)) cands)))
     (when *load-truename*
       (let ((dir (make-pathname :name nil :type nil :defaults *load-truename*)))
         (push (namestring (merge-pathnames "../build/deftape-engined" dir)) cands)))
@@ -51,14 +184,12 @@
     (nreverse cands)))
 
 (defun load-engine-library (&optional path)
-  "Locate the deftape-engined binary (verifies it exists and is executable)."
+  "Locate the deftape-engined binary, dynamically building and caching it from bundled
+C sources under ~/.cache/deftape/ when no prebuilt local binary is present."
   (when path (setf *library-path* path))
-  (let ((found (loop for p in (default-daemon-candidates)
-                     when (probe-file p) return (namestring (truename p)))))
-    (unless found
-      (error "Could not locate deftape-engined (tried ~{~a~^, ~}). Run `make` first."
-             (default-daemon-candidates)))
-    found))
+  (or (loop for p in (default-daemon-candidates)
+            when (probe-file p) return (namestring (truename p)))
+      (ensure-built-daemon)))
 
 (defun runtime-dir ()
   (let* ((xdg (sb-ext:posix-getenv "XDG_RUNTIME_DIR"))

@@ -114,7 +114,24 @@
                                  "engine-restart should spawn a new daemon PID")
                     (format t "[PASS] Shared service auto-start, attach (PID ~d), and restart (PID ~d)~%"
                             pid1 (eng:engine-daemon-pid c1)))
-               (eng:engine-destroy c1 :shutdown t))))
+               (eng:engine-destroy c1 :shutdown t)))
+
+           ;; 6. Dynamic C daemon build & cache proof (Tier 2 :arch :any runtime path)
+           (let* ((dyn-bin (eng:ensure-built-daemon))
+                  (dyn-bin2 (eng:ensure-built-daemon))
+                  (eng:*library-path* dyn-bin)
+                  (sock (format nil "/tmp/deftape-dyn-test-~d.sock" (get-universal-time)))
+                  (shm  (format nil "/tmp/deftape-dyn-test-~d.shm" (get-universal-time)))
+                  (c (eng:engine-create :pipewire nil :shared nil :sock-path sock :shm-path shm)))
+             (unwind-protect
+                  (progn
+                    (assert-true (and (probe-file dyn-bin) (string= dyn-bin dyn-bin2))
+                                 "Dynamic daemon build must produce a stable cached binary")
+                    (assert-true (plusp (eng:engine-daemon-pid c))
+                                 "Dynamically built deftape-engined must start and answer PID")
+                    (format t "[PASS] Dynamic C daemon cache-build & startup (~a, PID ~d)~%"
+                            dyn-bin (eng:engine-daemon-pid c)))
+               (eng:engine-destroy c :shutdown t))))
       (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir)
                                   :validate t :if-does-not-exist :ignore)))
   (format t "[PASS] All DEFTAPE Lisp core tests green!~%"))
