@@ -437,7 +437,6 @@ static void process_dsp_block(deftape_engine_t *eng,
                 memset(play_tmp, 0, cnt * sizeof(float));
             }
 
-            const int monitor_live = armed && (mon || recording);
             for (uint32_t k = 0; k < cnt; k++) {
                 float s_in = in_buf ? (in_buf[off + k] * trim_lin) : 0.0f;
                 float s_meter = 0.0f;
@@ -449,16 +448,13 @@ static void process_dsp_block(deftape_engine_t *eng,
                 } else if (playing) {
                     float s_play = play_tmp[k];
                     if (audible) s_mix += s_play * gain;
-                    if (mon && armed && audible) s_mix += s_in * gain;
-                    s_meter = (armed && mon) ? (fabsf(s_in) > fabsf(s_play) ? s_in : s_play)
-                                             : (audible ? s_play * gain : 0.0f);
-                } else if (monitor_live || (armed && in_buf)) {
-                    /* Stopped: meter armed inputs live so user can set levels! */
+                    if (mon && audible) s_mix += s_in * gain;
+                    s_meter = mon ? (fabsf(s_in) > fabsf(s_play) ? s_in : s_play)
+                                  : (audible ? s_play * gain : 0.0f);
+                } else {
+                    /* Stopped: meter inputs live and pass through any channel with MON enabled */
                     s_meter = s_in;
                     if (mon && audible) s_mix = s_in * gain;
-                } else if (in_buf) {
-                    /* Even un-armed inputs show subtle input-stage meter on bridge */
-                    s_meter = s_in;
                 }
 
                 float a = fabsf(s_meter);
@@ -1255,6 +1251,13 @@ int deftape_set_take_dir(deftape_engine_t *eng, const char *dir_path) {
 
 int deftape_play(deftape_engine_t *eng) {
     if (!eng) return -1;
+    if (!atomic_load_explicit(&eng->playing, memory_order_acquire)) {
+        uint64_t pos = atomic_load_explicit(&eng->position_frames, memory_order_acquire);
+        uint64_t tlen = atomic_load_explicit(&eng->take_length_frames, memory_order_acquire);
+        if (tlen > 0 && pos >= tlen) {
+            deftape_seek(eng, 0);
+        }
+    }
     atomic_store_explicit(&eng->playing, 1, memory_order_release);
     return 0;
 }

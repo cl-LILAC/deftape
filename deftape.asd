@@ -1,6 +1,6 @@
 (asdf:defsystem "deftape"
   :description "DEFTAPE — Tape-first Common Lisp multitrack Portastudio workstation for Generix"
-  :version "0.1.0"
+  :version "0.1.1"
   :depends-on ("deftape/core"))
 
 (asdf:defsystem "deftape/core"

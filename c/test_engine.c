@@ -60,12 +60,23 @@ static void test_offline_record_playback(void) {
 
     assert(deftape_get_take_length_frames(eng) == total);
 
-    /* Seek to 0, disarm, play back from disk, and verify non-silent audio! */
+    /* Disarm and verify MON works while stopped & disarmed (including stereo mate!) */
     deftape_set_track_armed(eng, 0, 0);
     deftape_set_track_armed(eng, 2, 0);
-    deftape_seek(eng, 0);
-    deftape_test_flush_disk(eng);
+    deftape_set_track_monitor(eng, 0, 1);
+    deftape_test_process_block(eng, in_ptrs, ol, or_, blk);
+    float mon_l = 0.0f, mon_r = 0.0f;
+    for (uint32_t k = 0; k < blk; k++) {
+        if (fabsf(ol[k]) > mon_l) mon_l = fabsf(ol[k]);
+        if (fabsf(or_[k]) > mon_r) mon_r = fabsf(or_[k]);
+    }
+    assert(mon_l > 0.4f);
+    assert(mon_r > 0.3f);
+    deftape_set_track_monitor(eng, 0, 0);
+
+    /* Pressing PLAY at EOF should auto-rewind to 0 and play back recorded audio! */
     deftape_play(eng);
+    deftape_test_flush_disk(eng);
 
     const float *null_ptrs[DEFTAPE_MAX_TRACKS];
     memset(null_ptrs, 0, sizeof(null_ptrs));
