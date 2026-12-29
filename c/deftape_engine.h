@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 #define DEFTAPE_MAX_TRACKS      36
-#define DEFTAPE_MAX_AUX_BUSES   2
+#define DEFTAPE_MAX_AUX_BUSES   8
 #define DEFTAPE_SAMPLE_RATE     48000
 #define DEFTAPE_MAX_PW_SOURCES  128
 #define DEFTAPE_MAX_PW_SINKS    32
@@ -61,9 +61,13 @@ void deftape_set_track_solo(deftape_engine_t *eng, int track, int solo);
 void deftape_set_track_stereo_head(deftape_engine_t *eng, int track, int stereo_head);
 void deftape_set_track_aux_send(deftape_engine_t *eng, int track, int bus, float level);
 
-/* Aux Send Buses (0 = OCTA A/B -> AF16Rig Out 3-4, 1 = OCTA C/D -> AF16Rig Out 5-6) */
+/* Aux Send Buses (0..7: 0=OCTA A/B Out 3-4, 1=OCTA C/D Out 5-6, 2=REVERB Out 7-8, 3..7=AUX 4..8) */
 void deftape_set_aux_gain(deftape_engine_t *eng, int bus, float gain);
 void deftape_set_aux_pre(deftape_engine_t *eng, int bus, int pre_fader);
+void deftape_set_aux_mono(deftape_engine_t *eng, int bus, int mono);
+int deftape_get_aux_mono(deftape_engine_t *eng, int bus);
+void deftape_set_aux_return_track(deftape_engine_t *eng, int bus, int track_idx);
+int deftape_get_aux_return_track(deftape_engine_t *eng, int bus);
 int deftape_set_aux_out_pair(deftape_engine_t *eng, int bus, int start_aux_idx);
 int deftape_get_aux_out_pair(deftape_engine_t *eng, int bus);
 float deftape_get_aux_peak_l(deftape_engine_t *eng, int bus);
@@ -117,6 +121,12 @@ void deftape_test_process_block_ex(deftape_engine_t *eng,
                                    float *aux1_l, float *aux1_r,
                                    float *aux2_l, float *aux2_r,
                                    uint32_t nframes);
+void deftape_test_process_block_aux(deftape_engine_t *eng,
+                                    const float * const *inputs,
+                                    float *out_l, float *out_r,
+                                    float *aux_l[DEFTAPE_MAX_AUX_BUSES],
+                                    float *aux_r[DEFTAPE_MAX_AUX_BUSES],
+                                    uint32_t nframes);
 void deftape_test_flush_disk(deftape_engine_t *eng);
 
 #ifdef __cplusplus

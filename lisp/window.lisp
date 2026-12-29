@@ -61,6 +61,15 @@
 ;; Pre-allocated FreeType font specs & layer tables (0 B per paint)
 (defparameter +layer-ids+ #(:active :b1 :b2 :b3 :b4 :pw))
 (defparameter +layer-labels+ #("" "A 1-8" "A 9-16" "ADAT 1" "ADAT 2" "PW"))
+(defparameter +bus-colors+
+  #(#x4AC8F0FF  ; Bus 1: Cyan   (OCTA A/B)
+    #xF0A340FF  ; Bus 2: Amber  (OCTA C/D)
+    #xB878FFFF  ; Bus 3: Violet (REVERB)
+    #x38D982FF  ; Bus 4: Green
+    #x56A4FFFF  ; Bus 5: Blue
+    #xF06898FF  ; Bus 6: Rose
+    #xF2D452FF  ; Bus 7: Gold
+    #x4EF2C8FF)) ; Bus 8: Mint
 
 ;;; ---------------------------------------------------------------------------
 ;;; Pre-allocated Hit-Box Pool (0 B per paint)
@@ -80,7 +89,7 @@
   "Construct a HIT-BOX instance."
   (apply #'make-instance 'hit-box args))
 
-(defconstant +max-hits+ 512)
+(defconstant +max-hits+ 1024)
 
 (defclass portastudio-view (ui-node)
   ((reel :initarg :reel :accessor view-reel)
@@ -90,21 +99,32 @@
                      (dotimes (i +max-hits+ v) (setf (svref v i) (make-hit-box))))
          :reader view-hits)
    (hit-count :initform 0 :accessor view-hit-count)
-   ;; Dragging state (faders, knobs, waveform scrub)
+   ;; Dragging state (faders, knobs, sends, bus gain, waveform scrub)
    (drag-kind :initform nil :accessor view-drag-kind)
    (drag-idx :initform -1 :accessor view-drag-idx)
+   (drag-bus :initform 0 :accessor view-drag-bus)
    (drag-x0 :initform 0 :accessor view-drag-x0)
    (drag-y0 :initform 0 :accessor view-drag-y0)
    (drag-w :initform 100 :accessor view-drag-w)
    (drag-h :initform 100 :accessor view-drag-h)
    (drag-val0 :initform 0.0f0 :accessor view-drag-val0)
-   ;; Inline track rename state
+   ;; Inline track / bus rename state
    (rename-idx :initform -1 :accessor view-rename-idx)
+   (rename-bus :initform -1 :accessor view-rename-bus)
    (rename-buf :initform "" :accessor view-rename-buf)
    ;; Floating PipeWire Source Patch Popover state
    (patch-idx :initform -1 :accessor view-patch-idx)
    (patch-x :initform 0 :accessor view-patch-x)
    (patch-y :initform 0 :accessor view-patch-y)
+   ;; Floating Per-Channel Sends Popover state
+   (sends-idx :initform -1 :accessor view-sends-idx)
+   (sends-x :initform 0 :accessor view-sends-x)
+   (sends-y :initform 0 :accessor view-sends-y)
+   ;; Full 8-Bus Send/Return Patchbay Matrix Overlay state
+   (router-open-p :initform nil :accessor view-router-open-p)
+   (router-layer :initform :active :accessor view-router-layer)
+   (router-rows :initform (make-array eng:+max-tracks+ :element-type 'fixnum :initial-element 0)
+                :reader view-router-rows)
    (draw-x :initform 0 :accessor view-draw-x)
    (draw-y :initform 0 :accessor view-draw-y)
    (cell-w :initform 7 :accessor view-cell-w))
@@ -652,19 +672,54 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                         (if st-p "BAL" "PAN") :knob-pan idx motif-p)
             (incf ry (+ ksz 18))))
 
-      ;; Row 4b: Octatrack Aux Send Bars (A/B -> AF16Rig Outs 3-4, C/D -> Outs 5-6)
-      (if compact-p
-          (let ((bw (- w 10)))
-            (paint-send-bar v c (+ x 5) ry bw 12 (s:track-state-aux1-send tr) "A/B" +accent-cyan+ dim :send-aux1 idx motif-p)
-            (incf ry 14)
-            (paint-send-bar v c (+ x 5) ry bw 12 (s:track-state-aux2-send tr) "C/D" +accent-amber+ dim :send-aux2 idx motif-p)
-            (incf ry 15))
-          (let* ((bw (floor (- w 13) 2))
-                 (x1 (+ x 5))
-                 (x2 (+ x1 bw 3)))
-            (paint-send-bar v c x1 ry bw 16 (s:track-state-aux1-send tr) "A/B" +accent-cyan+ dim :send-aux1 idx motif-p)
-            (paint-send-bar v c x2 ry bw 16 (s:track-state-aux2-send tr) "C/D" +accent-amber+ dim :send-aux2 idx motif-p)
-            (incf ry 20)))
+      ;; Row 4b: Per-Channel Sends Config Pill + 8-Bus Mini Color Level Bars
+      ;; Left-click opens Channel Sends Popover; Right-click opens full 8-Bus Patchbay Matrix.
+      (let* ((sx (+ x 5))
+             (sw (- w 10))
+             (sh (if compact-p 16 18))
+             (sends-open (= idx (view-sends-idx v)))
+             (any-hot nil))
+        (dotimes (b eng:+max-aux-buses+)
+          (when (> (s:track-aux-send tr b) 0.005f0)
+            (setf any-hot t)))
+        (canvas-fill-rect c sx ry sw sh (if sends-open #x143038FF #x10161EFF))
+        (canvas-stroke-rect c sx ry sw sh 1 (cond (sends-open +vfd-cyan+)
+                                                  (any-hot #x3C5668FF)
+                                                  (t #x283444FF)))
+        (if compact-p
+            ;; Compact strip: 8 equal mini color bars across full width
+            (let* ((bar-area (- sw 6))
+                   (step (max 3 (floor bar-area eng:+max-aux-buses+)))
+                   (bw (max 2 (- step 1)))
+                   (max-h (- sh 4)))
+              (dotimes (b eng:+max-aux-buses+)
+                (let* ((sv (s:track-aux-send tr b))
+                       (bx (+ sx 3 (* b step)))
+                       (bh (round (* (min 1.0f0 sv) max-h)))
+                       (bcol (svref +bus-colors+ b)))
+                  (canvas-fill-rect c bx (+ ry 2) bw max-h #x18202AFF)
+                  (when (> bh 0)
+                    (canvas-fill-rect c bx (+ ry 2 (- max-h bh)) bw bh bcol)))))
+            ;; Wide strip: "SND" label on left + 8 crisp color-coded mini bars on right
+            (let* ((lbl-w 28)
+                   (bars-x (+ sx lbl-w 4))
+                   (bars-w (max 24 (- sw lbl-w 7)))
+                   (step (max 3 (floor bars-w eng:+max-aux-buses+)))
+                   (bw (max 2 (- step 2)))
+                   (max-h (- sh 4)))
+              (ui-txt c "SND" (+ sx 4) (+ ry 4)
+                      (cond (sends-open +vfd-cyan+) (any-hot +slate-ink+) (t dim))
+                      :role :ui-bold :px 9 :motif-p motif-p)
+              (dotimes (b eng:+max-aux-buses+)
+                (let* ((sv (s:track-aux-send tr b))
+                       (bx (+ bars-x (* b step)))
+                       (bh (round (* (min 1.0f0 sv) max-h)))
+                       (bcol (svref +bus-colors+ b)))
+                  (canvas-fill-rect c bx (+ ry 2) bw max-h #x18202AFF)
+                  (when (> bh 0)
+                    (canvas-fill-rect c bx (+ ry 2 (- max-h bh)) bw bh bcol))))))
+        (push-hit v sx ry sw sh :open-sends idx 0)
+        (incf ry (+ sh 4)))
 
       ;; Row 5: Machined Tactile Switches (ARM / MON / M / S)
       (let* ((bw (floor (- w 13) 2))
@@ -858,9 +913,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
              (ctrl (s:session-midi-ctrl reel))
              (roto-ok (and ctrl (mc:midi-controller-roto-connected-p ctrl)))
              (roto-dev (and ctrl (mc:midi-controller-connected-p ctrl)))
-             (roto-pip (cond (roto-ok :green) (roto-dev :amber) (t :off)))
-             (a1-on (>= (s:session-aux1-out-pair reel) 0))
-             (a2-on (>= (s:session-aux2-out-pair reel) 0)))
+             (roto-pip (cond (roto-ok :green) (roto-dev :amber) (t :off))))
         (paint-hw-btn v c rx cy bw 20 "DIM -18" (when (s:session-master-dim-p reel) +accent-amber+)
                       ink hi lo btn-base :master-dim 0 0 :role :ui-bold :px 10 :motif-p motif-p)
         (paint-hw-btn v c (+ rx bw 4) cy (- rw bw 4) 20 "MONO" (when (s:session-master-mono-p reel) +accent-blue+)
@@ -875,13 +928,28 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                            :role :ui :px 10 :motif-p motif-p)
         (push-hit v rx (+ cy 23) rw 20 :cycle-sink)
 
-        ;; Octatrack Aux Send Bus Routing Pills (Left-click: output pair, Right-click: PRE/POST)
-        (paint-hw-btn v c rx (+ cy 46) bw 20 (s:session-aux1-route-text reel)
-                      nil (if a1-on +accent-cyan-hi+ dim) hi lo #x121C24FF :cycle-aux-out 0 0
-                      :role :ui-bold :px 9 :led-color (if a1-on :cyan :off) :motif-p motif-p)
-        (paint-hw-btn v c (+ rx bw 4) (+ cy 46) (- rw bw 4) 20 (s:session-aux2-route-text reel)
-                      nil (if a2-on +accent-amber-hi+ dim) hi lo #x1E1A12FF :cycle-aux-out 1 0
-                      :role :ui-bold :px 9 :led-color (if a2-on :amber :off) :motif-p motif-p)
+        ;; Quick Hardware Send Bus Summary Row (Buses 1-3: Octa A/B, Octa C/D, Reverb)
+        ;; Left-click opens full 8-Bus Patchbay Matrix; Right-click toggles PRE/POST on that bus.
+        (let* ((b0 (s:session-aux-bus reel 0))
+               (b1 (s:session-aux-bus reel 1))
+               (b2 (s:session-aux-bus reel 2))
+               (w3 (floor (- rw 6) 3))
+               (x0 rx)
+               (x1 (+ rx w3 3))
+               (x2 (+ x1 w3 3))
+               (w2 (- (+ rx rw) x2)))
+          (paint-hw-btn v c x0 (+ cy 46) w3 20 (s:aux-bus-pill-text b0)
+                        nil (if (>= (s:aux-bus-out-pair b0) 0) +accent-cyan-hi+ dim)
+                        hi lo #x121C24FF :open-router-bus 0 0
+                        :role :ui-bold :px 9 :motif-p motif-p)
+          (paint-hw-btn v c x1 (+ cy 46) w3 20 (s:aux-bus-pill-text b1)
+                        nil (if (>= (s:aux-bus-out-pair b1) 0) +accent-amber-hi+ dim)
+                        hi lo #x1E1A12FF :open-router-bus 1 0
+                        :role :ui-bold :px 9 :motif-p motif-p)
+          (paint-hw-btn v c x2 (+ cy 46) w2 20 (s:aux-bus-pill-text b2)
+                        nil (if (>= (s:aux-bus-out-pair b2) 0) #xD8B0FFFF dim)
+                        hi lo #x1C1428FF :open-router-bus 2 0
+                        :role :ui-bold :px 9 :motif-p motif-p))
 
         ;; Engine Status + Sample Rate / Xrun VFD
         (canvas-fill-machined-bevel c rx (+ cy 69) rw 31 +slate-vfd-well+ #x3B4758FF #x070A0EFF
@@ -979,6 +1047,338 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
         (draw-clipped-text c "into 'DEFTAPE: PW App 1-4' in qpwgraph." (+ px 8) (+ ry 19) (- pw 16) +vfd-dim+ :role :ui :px 9)))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Floating Per-Channel Sends Popover (All 8 Hardware Send Buses for Track X)
+;;; ---------------------------------------------------------------------------
+
+(defun paint-channel-sends-popover (v c win-x win-y win-w win-h reel motif-p chrome-ramp)
+  (let ((idx (view-sends-idx v)))
+    (when (and (not (view-router-open-p v))
+               (<= 0 idx (1- eng:+max-tracks+)))
+      (let* ((tr (svref (s:session-tracks reel) idx))
+             (st-p (s:track-state-stereo-head-p tr))
+             (pw 286)
+             (row-h 25)
+             (ph (+ 58 (* eng:+max-aux-buses+ row-h)))
+             (px (max (+ win-x 8) (min (+ win-x win-w (- pw) -8) (view-sends-x v))))
+             (py (max (+ win-y 8) (min (+ win-y win-h (- ph) -8) (view-sends-y v))))
+             (hi (if motif-p (bevel-ramp-hi chrome-ramp) +slate-hi+))
+             (lo (if motif-p (bevel-ramp-lo chrome-ramp) +slate-lo+))
+             (ink (if motif-p (bevel-ramp-fg chrome-ramp) +slate-ink+))
+             (btn-base (if motif-p #x8C9CA9FF #x2B3442FF))
+             (ry (+ py 6)))
+        (canvas-fill-drop-shadow c px py pw ph :offset-x 4 :offset-y 5 :spread 5 :alpha 155)
+        (canvas-fill-machined-bevel c px py pw ph #x1A212BFF hi lo :bevel 1 :hairline-p t :sheen-p nil)
+        (canvas-stroke-rect c px py pw ph 1 +vfd-cyan+)
+        (push-hit v px py pw ph :sends-noop 0 0)
+
+        ;; Header: Channel label + MATRIX button + CLR button
+        (draw-clipped-text c (if st-p (s:track-state-stereo-num-text tr) (s:track-state-num-text tr))
+                           (+ px 8) (+ ry 2) 46 +accent-amber+ :role :ui-bold :px 10 :motif-p motif-p)
+        (draw-clipped-text c (s:track-state-name tr)
+                           (+ px 56) (+ ry 2) (- pw 158) +vfd-cyan+ :role :ui-bold :px 11 :motif-p motif-p)
+        (paint-hw-btn v c (+ px pw -96) ry 54 18 "MATRIX" nil +vfd-cyan+ hi lo btn-base :open-router-from-sends 0 0
+                      :role :ui-bold :px 9 :motif-p motif-p)
+        (paint-hw-btn v c (+ px pw -39) ry 33 18 "CLR" nil +accent-red-hi+ hi lo btn-base :clear-track-sends idx 0
+                      :role :ui-bold :px 9 :motif-p motif-p)
+        (incf ry 23)
+        (canvas-draw-groove c (+ px 6) ry (- pw 12) :hi-rgba #x3D495AFF :lo-rgba #x0A0E14FF)
+        (incf ry 5)
+
+        ;; 8 Send Bus Rows
+        (dotimes (b eng:+max-aux-buses+)
+          (let* ((ab (s:session-aux-bus reel b))
+                 (bcol (svref +bus-colors+ b))
+                 (active-out (>= (s:aux-bus-out-pair ab) 0))
+                 (guarded (s:track-return-guard-p reel idx b))
+                 (sv (s:track-aux-send tr b))
+                 (sl-x (+ px 154))
+                 (sl-w (- pw 162))
+                 (sl-h 19))
+            ;; Bus color swatch + Bus Name + Target Out tag
+            (canvas-fill-rect c (+ px 8) (+ ry 3) 4 15 (if active-out bcol #x354150FF))
+            (draw-clipped-text c (s:aux-bus-name ab) (+ px 16) (+ ry 2) 76
+                               (if active-out ink +slate-muted+) :role :ui-bold :px 10 :motif-p motif-p)
+            (draw-clipped-text c (s:aux-bus-target-text ab) (+ px 94) (+ ry 3) 56
+                               (if active-out +slate-dim+ #x4E5B6BFF) :role :ui :px 9 :motif-p motif-p)
+            (if guarded
+                (progn
+                  (canvas-fill-rect c sl-x (+ ry 1) sl-w sl-h #x2C1419FF)
+                  (canvas-stroke-rect c sl-x (+ ry 1) sl-w sl-h 1 +accent-red+)
+                  (ui-txt c "RET GUARD" (+ sl-x 22) (+ ry 4) +accent-red-hi+ :role :ui-bold :px 9 :motif-p motif-p))
+                (let* ((clamped (max 0.0f0 (min 1.0f0 sv)))
+                       (hot (> clamped 0.005f0))
+                       (fill-w (round (* clamped (max 0 (- sl-w 4)))))
+                       (pct-txt (s:track-aux-send-text tr b)))
+                  (canvas-fill-rect c sl-x (+ ry 1) sl-w sl-h #x0B1017FF)
+                  (canvas-stroke-rect c sl-x (+ ry 1) sl-w sl-h 1 (if hot bcol #x2A3646FF))
+                  (when (> fill-w 0)
+                    (canvas-fill-rect c (+ sl-x 2) (+ ry 3) fill-w (- sl-h 4)
+                                      (if active-out bcol #x475567FF)))
+                  (let* ((tw (ui-txt-w c pct-txt :role :ui-bold :px 9 :motif-p motif-p))
+                         (tx (+ sl-x (max 3 (floor (- sl-w tw) 2)))))
+                    (when hot
+                      (canvas-fill-rect c (- tx 3) (+ ry 3) (+ tw 6) 13 #x080D12CC))
+                    (ui-txt c pct-txt tx (+ ry 4) (if hot +white+ +slate-dim+) :role :ui-bold :px 9 :motif-p motif-p))
+                  (push-hit v sl-x (+ ry 1) sl-w sl-h :send-slider idx b)))
+            (incf ry row-h)))
+
+        ;; Footer hint
+        (canvas-draw-groove c (+ px 6) (+ ry 1) (- pw 12) :hi-rgba #x3D495AFF :lo-rgba #x0A0E14FF)
+        (draw-clipped-text c "Drag: level | R: 0% | MATRIX: outs"
+                           (+ px 8) (+ ry 6) (- pw 16) +slate-dim+ :role :ui :px 9 :motif-p motif-p)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Full 8-Bus Send/Return Patchbay Matrix Overlay (ROUTES / Hotkey P)
+;;; ---------------------------------------------------------------------------
+
+(defun %compute-router-rows (v reel)
+  "Fill (VIEW-ROUTER-ROWS V) with visible non-slave track indices for VIEW-ROUTER-LAYER; return count."
+  (let ((rows (view-router-rows v))
+        (tracks (s:session-tracks reel))
+        (layer (view-router-layer v))
+        (cnt 0))
+    (flet ((add-row (i)
+             (when (< cnt eng:+max-tracks+)
+               (setf (aref rows cnt) i)
+               (incf cnt))))
+      (if (eq layer :active)
+          (progn
+            (dotimes (i eng:+max-tracks+)
+              (let ((tr (svref tracks i))
+                    (is-r (and (> i 0) (s:track-state-stereo-head-p (svref tracks (1- i))))))
+                (unless is-r
+                  (let ((any-send nil))
+                    (dotimes (b eng:+max-aux-buses+)
+                      (when (> (s:track-aux-send tr b) 0.005f0)
+                        (setf any-send t)))
+                    (when (or (s:track-state-patched-p tr)
+                              (s:track-state-armed-p tr)
+                              (s:track-state-mon-p tr)
+                              any-send)
+                      (add-row i))))))
+            (when (zerop cnt)
+              (dotimes (i 8) (add-row i))))
+          (multiple-value-bind (start end)
+              (case layer
+                (:b1 (values 0 8))
+                (:b2 (values 8 16))
+                (:b3 (values 16 24))
+                (:b4 (values 24 32))
+                (:pw (values 32 36))
+                (otherwise (values 0 8)))
+            (loop for i from start below end
+                  for is-r = (and (> i 0) (s:track-state-stereo-head-p (svref tracks (1- i))))
+                  unless is-r do (add-row i)))))
+    cnt))
+
+(defun paint-router-overlay (v c win-x win-y win-w win-h reel motif-p chrome-ramp)
+  (when (view-router-open-p v)
+    (let* ((ox (+ win-x 20))
+           (oy (+ win-y 18))
+           (ow (max 880 (- win-w 40)))
+           (oh (max 500 (- win-h 36)))
+           (hi (if motif-p (bevel-ramp-hi chrome-ramp) +slate-hi+))
+           (lo (if motif-p (bevel-ramp-lo chrome-ramp) +slate-lo+))
+           (ink (if motif-p (bevel-ramp-fg chrome-ramp) +slate-ink+))
+           (dim (if motif-p #x24303AFF +slate-dim+))
+           (btn-base (if motif-p #x8C9CA9FF #x2B3442FF))
+           (tracks (s:session-tracks reel))
+           (label-w 164)
+           (gap 4)
+           (grid-x (+ ox 10))
+           (grid-w (- ow 20))
+           (col-w (max 76 (floor (- grid-w label-w (* gap eng:+max-aux-buses+)) eng:+max-aux-buses+)))
+           (ry (+ oy 8)))
+      ;; Dimmed backdrop intercepts clicks outside the overlay
+      (canvas-fill-rect c win-x win-y win-w win-h #x05080DC8)
+      (push-hit v win-x win-y win-w win-h :close-router 0 0)
+
+      ;; Main machined Patchbay panel
+      (canvas-fill-drop-shadow c ox oy ow oh :offset-x 0 :offset-y 6 :spread 8 :alpha 180)
+      (canvas-fill-machined-bevel c ox oy ow oh #x161C25FF hi lo :bevel 2 :hairline-p t :sheen-p nil)
+      (canvas-stroke-rect c ox oy ow oh 1 +vfd-cyan+)
+      (push-hit v ox oy ow oh :router-noop 0 0)
+
+      ;; Title bar + Bank Filter Tabs + Close button
+      (ui-txt c "SEND / RETURN PATCHBAY" (+ ox 12) (+ ry 3) +vfd-cyan+ :role :brand :px 10 :motif-p motif-p)
+      (let ((tx (+ ox 236))
+            (rlayer (view-router-layer v)))
+        (dotimes (i 6)
+          (let* ((lid (svref +layer-ids+ i))
+                 (lbl (if (zerop i) "ACTIVE" (svref +layer-labels+ i)))
+                 (act (eq rlayer lid))
+                 (bw (+ 14 (ui-txt-w c lbl :role :ui-bold :px 10 :motif-p motif-p))))
+            (paint-hw-btn v c tx ry bw 20 lbl (when act (if (eq lid :active) +vfd-cyan+ +accent-blue+))
+                          ink hi lo btn-base :router-layer i 0 :role :ui-bold :px 10 :motif-p motif-p)
+            (incf tx (+ bw 4)))))
+      (paint-hw-btn v c (+ ox ow -84) ry 74 20 "CLOSE" nil +accent-amber-hi+ hi lo btn-base :close-router 0 0
+                    :role :ui-bold :px 10 :motif-p motif-p)
+      (incf ry 27)
+      (canvas-draw-groove c (+ ox 8) ry (- ow 16) :hi-rgba #x3D495AFF :lo-rgba #x080C12FF)
+      (incf ry 6)
+
+      ;; Top Row: 8 Output Bus Header Cards aligned directly above the 8 Matrix Columns
+      (let ((card-h 102))
+        ;; Top-left corner info card
+        (canvas-fill-rect c grid-x ry label-w card-h #x10161EFF)
+        (canvas-stroke-rect c grid-x ry label-w card-h 1 #x283444FF)
+        (ui-txt c "INPUT -> BUS" (+ grid-x 8) (+ ry 8) +accent-amber+ :role :brand :px 9 :motif-p motif-p)
+        (draw-clipped-text c "Name: Rename Bus" (+ grid-x 8) (+ ry 28) (- label-w 14) dim :role :ui :px 9 :motif-p motif-p)
+        (draw-clipped-text c "Out: Cycle AF16Rig" (+ grid-x 8) (+ ry 43) (- label-w 14) dim :role :ui :px 9 :motif-p motif-p)
+        (draw-clipped-text c "ST/M: Stereo/Mono" (+ grid-x 8) (+ ry 58) (- label-w 14) dim :role :ui :px 9 :motif-p motif-p)
+        (draw-clipped-text c "RET: Loop Guard" (+ grid-x 8) (+ ry 73) (- label-w 14) dim :role :ui :px 9 :motif-p motif-p)
+        (draw-clipped-text c "Drag: Send | R: 0%" (+ grid-x 8) (+ ry 87) (- label-w 14) +vfd-dim+ :role :ui :px 9 :motif-p motif-p)
+
+        ;; 8 Bus Cards
+        (dotimes (b eng:+max-aux-buses+)
+          (let* ((ab (s:session-aux-bus reel b))
+                 (cx (+ grid-x label-w gap (* b (+ col-w gap))))
+                 (bcol (svref +bus-colors+ b))
+                 (active-out (>= (s:aux-bus-out-pair ab) 0))
+                 (renaming-p (= b (view-rename-bus v))))
+            (canvas-fill-machined-bevel c cx ry col-w card-h
+                                        (if active-out #x1D2430FF #x131820FF) hi lo
+                                        :bevel 1 :hairline-p t :sheen-p nil
+                                        :accent-top-rgba (if active-out bcol #x344050FF))
+            ;; Row 1: Inline-renameable Bus Name
+            (let ((ny (+ ry 6)))
+              (if renaming-p
+                  (let* ((buf (view-rename-buf v))
+                         (tw (ui-txt-w c buf :role :ui-bold :px 10 :motif-p motif-p)))
+                    (canvas-fill-rect c (+ cx 4) ny (- col-w 8) 17 #x081318FF)
+                    (canvas-stroke-rect c (+ cx 4) ny (- col-w 8) 17 1 +vfd-cyan+)
+                    (draw-clipped-text c buf (+ cx 7) (+ ny 2) (- col-w 14) +vfd-cyan+ :role :ui-bold :px 10 :motif-p motif-p)
+                    (canvas-fill-rect c (min (+ cx col-w -8) (+ cx 8 tw)) (+ ny 3) 2 11 +vfd-cyan+))
+                  (progn
+                    (draw-clipped-text c (s:aux-bus-name ab) (+ cx 6) (+ ny 2) (- col-w 12)
+                                       (if active-out bcol dim) :role :ui-bold :px 11 :motif-p motif-p)
+                    (push-hit v (+ cx 4) ny (- col-w 8) 17 :rename-bus b 0))))
+
+            ;; Row 2: AF16Rig Target Output Picker (L-click next, R-click prev)
+            (paint-hw-btn v c (+ cx 4) (+ ry 25) (- col-w 8) 19 (s:aux-bus-target-text ab)
+                          nil (if active-out +white+ +slate-muted+) hi lo
+                          (if active-out #x14222DFF #x10151DFF) :cycle-aux-out b 0
+                          :role :ui-bold :px 9 :motif-p motif-p)
+
+            ;; Row 3: ST/M | PRE/PST | RET:xx
+            (let* ((mry (+ ry 47))
+                   (st-w 24)
+                   (pre-w 28)
+                   (ret-x (+ cx 4 st-w 2 pre-w 2))
+                   (ret-w (max 28 (- (+ cx col-w -4) ret-x)))
+                   (has-ret (>= (s:aux-bus-return-track ab) 0)))
+              (paint-hw-btn v c (+ cx 4) mry st-w 18 (if (s:aux-bus-mono-p ab) "M" "ST")
+                            (when (s:aux-bus-mono-p ab) +accent-amber+) ink hi lo btn-base :toggle-aux-mono b 0
+                            :role :ui-bold :px 9 :motif-p motif-p)
+              (paint-hw-btn v c (+ cx 4 st-w 2) mry pre-w 18 (if (s:aux-bus-pre-p ab) "PRE" "PST")
+                            (when (s:aux-bus-pre-p ab) +accent-cyan+) ink hi lo btn-base :toggle-aux-pre b 0
+                            :role :ui-bold :px 8 :motif-p motif-p)
+              (paint-hw-btn v c ret-x mry ret-w 18 (s:aux-bus-return-text ab)
+                            (when has-ret +accent-red+) ink hi lo btn-base :cycle-aux-return b 0
+                            :role :ui-bold :px 8 :motif-p motif-p))
+
+            ;; Row 4: Bus Master Gain bar (0..150%) + Live L/R output peak meter
+            (let* ((gy (+ ry 69))
+                   (gx (+ cx 4))
+                   (gw (- col-w 8))
+                   (gh 16)
+                   (pct (max 0.0f0 (min 1.0f0 (/ (the single-float (s:aux-bus-gain ab)) 1.5f0))))
+                   (fw (round (* pct (max 0 (- gw 4)))))
+                   (gtxt (s:aux-bus-gain-text ab))
+                   (tw (ui-txt-w c gtxt :role :ui-bold :px 9 :motif-p motif-p)))
+              (canvas-fill-rect c gx gy gw gh #x0B1017FF)
+              (canvas-stroke-rect c gx gy gw gh 1 #x2A3646FF)
+              (when (> fw 0)
+                (canvas-fill-rect c (+ gx 2) (+ gy 2) fw (- gh 4) (if active-out bcol #x475567FF)))
+              (let ((gtx (+ gx (max 3 (floor (- gw tw) 2)))))
+                (canvas-fill-rect c (- gtx 3) (+ gy 2) (+ tw 6) (- gh 4) #x080D12CC)
+                (ui-txt c gtxt gtx (+ gy 2) +white+ :role :ui-bold :px 9 :motif-p motif-p))
+              (push-hit v gx gy gw gh :bus-gain b 0)
+              ;; Thin live L/R output peak strip underneath gain bar
+              (let* ((my (+ gy gh 3))
+                     (pl (min 1.0f0 (max 0.0f0 (the single-float (s:aux-bus-peak-l ab)))))
+                     (pr (min 1.0f0 (max 0.0f0 (the single-float (s:aux-bus-peak-r ab)))))
+                     (wl (round (* pl gw)))
+                     (wr (round (* pr gw))))
+                (canvas-fill-rect c gx my gw 3 #x0B1017FF)
+                (canvas-fill-rect c gx (+ my 4) gw 3 #x0B1017FF)
+                (when (> wl 0) (canvas-fill-rect c gx my wl 3 (if (> pl 0.85f0) +accent-red+ +accent-green+)))
+                (when (> wr 0) (canvas-fill-rect c gx (+ my 4) wr 3 (if (> pr 0.85f0) +accent-red+ +accent-green+)))))))
+        (incf ry (+ card-h 6)))
+
+      ;; Bottom Grid: Input Track Rows x 8 Bus Columns
+      (let* ((rcnt (%compute-router-rows v reel))
+             (rows (view-router-rows v))
+             (avail-h (max 120 (- (+ oy oh -24) ry)))
+             (max-rows (min rcnt (max 1 (floor avail-h 24))))
+             (row-h (min 34 (max 24 (floor avail-h (max 1 max-rows))))))
+        (dotimes (ri max-rows)
+          (let* ((tidx (aref rows ri))
+                 (tr (svref tracks tidx))
+                 (st-p (s:track-state-stereo-head-p tr))
+                 (y0 (+ ry (* ri row-h)))
+                 (ch (- row-h 3)))
+            ;; Row label cell: Ch badge + Track Name + Source Tag
+            (canvas-fill-rect c grid-x y0 label-w ch (if (evenp ri) #x1B222DFF #x171D27FF))
+            (canvas-stroke-rect c grid-x y0 label-w ch 1 #x283444FF)
+            (canvas-fill-rect c (+ grid-x 3) (+ y0 3) (if st-p 44 24) (- ch 6) +slate-well+)
+            (ui-txt c (if st-p (s:track-state-stereo-num-text tr) (s:track-state-num-text tr))
+                    (+ grid-x 6) (+ y0 (floor (- ch 10) 2))
+                    (if st-p +accent-cyan+ +accent-amber+) :role :ui-bold :px 9 :motif-p motif-p)
+            (draw-clipped-text c (s:track-state-name tr)
+                               (+ grid-x (if st-p 51 31)) (+ y0 3) (- label-w (if st-p 55 35))
+                               ink :role :ui-bold :px 10 :motif-p motif-p)
+            (when (>= ch 25)
+              (draw-clipped-text c (s:track-state-source-label tr)
+                                 (+ grid-x (if st-p 51 31)) (+ y0 15) (- label-w (if st-p 55 35))
+                                 +slate-muted+ :role :ui :px 8 :motif-p motif-p))
+
+            ;; 8 Matrix Send Cells (aligned directly under Bus Cards 0..7)
+            (dotimes (b eng:+max-aux-buses+)
+              (let* ((ab (s:session-aux-bus reel b))
+                     (cx (+ grid-x label-w gap (* b (+ col-w gap))))
+                     (bcol (svref +bus-colors+ b))
+                     (active-out (>= (s:aux-bus-out-pair ab) 0))
+                     (guarded (s:track-return-guard-p reel tidx b))
+                     (sv (s:track-aux-send tr b)))
+                (if guarded
+                    (progn
+                      (canvas-fill-rect c cx y0 col-w ch #x2B1318FF)
+                      (canvas-stroke-rect c cx y0 col-w ch 1 +accent-red+)
+                      (let* ((lbl "RET GUARD")
+                             (tw (ui-txt-w c lbl :role :ui-bold :px 9 :motif-p motif-p)))
+                        (ui-txt c lbl (+ cx (max 3 (floor (- col-w tw) 2)))
+                                (+ y0 (floor (- ch 10) 2)) +accent-red-hi+ :role :ui-bold :px 9 :motif-p motif-p)))
+                    (let* ((clamped (max 0.0f0 (min 1.0f0 sv)))
+                           (hot (> clamped 0.005f0))
+                           (fw (round (* clamped (max 0 (- col-w 4)))))
+                           (ptxt (s:track-aux-send-text tr b))
+                           (tw (ui-txt-w c ptxt :role :ui-bold :px 9 :motif-p motif-p)))
+                      (canvas-fill-rect c cx y0 col-w ch (if (evenp ri) #x0D1219FF #x0A0F15FF))
+                      (canvas-stroke-rect c cx y0 col-w ch 1 (if hot bcol #x222C3AFF))
+                      (when (> fw 0)
+                        (canvas-fill-rect c (+ cx 2) (+ y0 2) fw (- ch 4)
+                                          (if active-out bcol #x475567FF)))
+                      (let ((ptx (+ cx (max 3 (floor (- col-w tw) 2)))))
+                        (when hot
+                          (canvas-fill-rect c (- ptx 3) (+ y0 (floor (- ch 13) 2)) (+ tw 6) 13 #x080D12CC))
+                        (ui-txt c ptxt ptx (+ y0 (floor (- ch 10) 2))
+                                (if hot +white+ #x495666FF)
+                                :role :ui-bold :px 9 :motif-p motif-p))
+                      (push-hit v cx y0 col-w ch :send-slider tidx b))))))))
+
+      ;; Overlay footer bar
+      (let ((fy (+ oy oh -20)))
+        (canvas-draw-groove c (+ ox 8) (- fy 2) (- ow 16) :hi-rgba #x2B3646FF :lo-rgba #x070A0EFF)
+        (draw-clipped-text c
+                           (if (>= (view-rename-bus v) 0)
+                               "Renaming Aux Bus: type name (syncs live to Roto-Control OLEDs), Enter to save, Esc to cancel"
+                               "All 8 Bus names & send levels sync live to Roto-Control Mix Mode | R-Click cell: 0% | R-Click Out: Prev | Esc: Close")
+                           (+ ox 12) (+ fy 2) (- ow 24)
+                           (if (>= (view-rename-bus v) 0) +vfd-cyan+ +slate-dim+)
+                           :role :ui :px 9 :motif-p motif-p)))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Retained UI Protocol Implementation
 ;;; ---------------------------------------------------------------------------
 
@@ -1059,6 +1459,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                              (decf rx 4))))
                     (rbtn (if motif-p "MOTIF" "SLATE") (when motif-p +accent-cyan+) :toggle-skin)
                     (rbtn (if compact "16-MIX" "8-WIDE") (when compact +accent-blue+) :toggle-density)
+                    (rbtn "ROUTES" (when (view-router-open-p v) +vfd-cyan+) :toggle-router)
                     (rbtn "DISARM" nil :disarm-all)
                     (rbtn "ARM" nil :arm-view)
                     (when (plusp (s:clip-count reel))
@@ -1097,13 +1498,15 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                                  (show-toast
                                   (s:session-toast-text reel))
                                  (t
-                                  "Space: Play/Stop | R: Rec | 0: RTZ | W: Wave | A/B & C/D: Octa Sends | R-Click Aux: Pre/Post"))
+                                  "Space: Play/Stop | R: Rec | 0: RTZ | W: Wave | P: Routes Matrix | Click SENDS on any strip"))
                                (+ x 10) (+ fy 5) (- w 20)
                                (if (or show-toast (>= (view-rename-idx v) 0)) +vfd-cyan+ +slate-dim+)
                                :role :ui :px 10 :motif-p motif-p))
 
-          ;; Floating PipeWire Patch Popover (drawn on top of everything)
-          (paint-patch-popover v canvas x y w h reel motif-p chrome-ramp))
+          ;; Floating Popovers & Full Patchbay Matrix Overlay (drawn on top, highest hit priority)
+          (paint-patch-popover v canvas x y w h reel motif-p chrome-ramp)
+          (paint-channel-sends-popover v canvas x y w h reel motif-p chrome-ramp)
+          (paint-router-overlay v canvas x y w h reel motif-p chrome-ramp))
       (error (e)
         (ignore-errors (s::set-toast reel (format nil "Render err: ~a" e)))))))
 
@@ -1115,6 +1518,10 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
   (when (>= (view-rename-idx v) 0)
     (s:rename-track (view-reel v) (view-rename-idx v) (view-rename-buf v))
     (setf (view-rename-idx v) -1
+          (view-rename-buf v) ""))
+  (when (>= (view-rename-bus v) 0)
+    (s:rename-aux-bus (view-reel v) (view-rename-bus v) (view-rename-buf v))
+    (setf (view-rename-bus v) -1
           (view-rename-buf v) "")))
 
 (defun scrub-waveform-at (v lx)
@@ -1148,14 +1555,14 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
       (:knob-pan
        (let ((val (+ (view-drag-val0 v) (/ (- (view-drag-y0 v) ly) 50.0f0))))
          (s:set-track-pan reel idx val)))
-      (:send-aux1
+      (:send-slider
        (let ((pct (/ (float (- lx (view-drag-x0 v)) 1.0f0)
                      (float (max 1 (view-drag-w v)) 1.0f0))))
-         (s:set-track-aux-send reel idx 0 pct)))
-      (:send-aux2
-       (let ((pct (/ (float (- lx (view-drag-x0 v)) 1.0f0)
-                     (float (max 1 (view-drag-w v)) 1.0f0))))
-         (s:set-track-aux-send reel idx 1 pct))))))
+         (s:set-track-aux-send reel idx (view-drag-bus v) pct)))
+      (:bus-gain
+       (let ((pct (max 0.0f0 (min 1.0f0 (/ (float (- lx (view-drag-x0 v)) 1.0f0)
+                                           (float (max 1 (view-drag-w v)) 1.0f0))))))
+         (s:set-aux-gain reel (view-drag-bus v) (* pct 1.5f0)))))))
 
 (defmethod ui-handle-pointer ((v portastudio-view) phase x y button mods)
   (declare (ignore mods))
@@ -1166,15 +1573,21 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
         (case phase
           (:press
            (let ((hb (find-hit v lx ly)))
-             ;; Dismiss popover if clicking outside popover items
+             ;; Dismiss PipeWire source popover if clicking outside popover items
              (when (and (>= (view-patch-idx v) 0)
                         (or (null hb)
                             (not (member (hit-box-kind hb) '(:popover-noop :patch-pick :patch-unpatch :rescan :open-patch)))))
                (setf (view-patch-idx v) -1)
                (ui-invalidate v))
-             ;; Commit inline rename if clicking away from the rename target
-             (when (and (>= (view-rename-idx v) 0)
-                        (or (null hb) (not (eq (hit-box-kind hb) :rename-track))))
+             ;; Dismiss per-channel Sends popover if clicking outside its items
+             (when (and (>= (view-sends-idx v) 0)
+                        (or (null hb)
+                            (not (member (hit-box-kind hb) '(:sends-noop :send-slider :clear-track-sends :open-router-from-sends :open-sends)))))
+               (setf (view-sends-idx v) -1)
+               (ui-invalidate v))
+             ;; Commit inline track/bus rename if clicking away
+             (when (and (or (>= (view-rename-idx v) 0) (>= (view-rename-bus v) 0))
+                        (or (null hb) (not (member (hit-box-kind hb) '(:rename-track :rename-bus)))))
                (commit-rename v)
                (ui-invalidate v))
              (when hb
@@ -1182,24 +1595,36 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                      (a1 (hit-box-arg1 hb))
                      (a2 (hit-box-arg2 hb)))
                  (cond
-                   ;; Right-click on fader/knob/send resets; right-click on Aux route toggles PRE/POST
+                   ;; Right-click shortcuts: reset fader/knob/send/bus-gain, prev output, clear return, toggle PRE/POST, or open Matrix
                    ((and (= button +right-button+)
-                         (member k '(:fader :master-fader :knob-trim :knob-pan :send-aux1 :send-aux2 :cycle-aux-out)))
+                         (member k '(:fader :master-fader :knob-trim :knob-pan :send-slider :bus-gain
+                                     :cycle-aux-out :cycle-aux-return :open-router-bus :open-sends)))
                     (case k
                       (:fader (s:set-track-gain reel a1 0.75f0))
                       (:master-fader (s:set-master-gain reel 0.75f0))
                       (:knob-trim (s:set-track-trim reel a1 0.50f0))
                       (:knob-pan (s:set-track-pan reel a1 0.0f0))
-                      (:send-aux1 (s:set-track-aux-send reel a1 0 0.0f0))
-                      (:send-aux2 (s:set-track-aux-send reel a1 1 0.0f0))
-                      (:cycle-aux-out (s:toggle-aux-pre reel a1)))
+                      (:send-slider
+                       (s:set-track-aux-send reel a1 a2 0.0f0)
+                       (s:save-reel reel))
+                      (:bus-gain
+                       (s:set-aux-gain reel a1 1.0f0)
+                       (s:save-reel reel))
+                      (:cycle-aux-out (s:cycle-aux-out-pair reel a1 -1))
+                      (:cycle-aux-return (s:set-aux-return-track reel a1 -1))
+                      (:open-router-bus (s:toggle-aux-pre reel a1))
+                      (:open-sends
+                       (setf (view-sends-idx v) -1
+                             (view-patch-idx v) -1
+                             (view-router-open-p v) t
+                             (view-router-layer v) (s:session-layer reel))))
                     (ui-invalidate v)
                     (return-from ui-handle-pointer t))
                    ((= button +left-button+)
-                    (when (member k '(:fader :knob-trim :knob-pan :send-aux1 :send-aux2 :arm :mon :mute :solo :rename-track :open-patch :stereo-link))
+                    (when (member k '(:fader :knob-trim :knob-pan :send-slider :open-sends :arm :mon :mute :solo :rename-track :open-patch :stereo-link))
                       (setf (s:session-selected-track reel) a1))
                     (case k
-                      (:popover-noop nil)
+                      ((:popover-noop :sends-noop :router-noop) nil)
                       (:wave-scrub
                        (setf (view-drag-kind v) :wave-scrub
                              (view-drag-x0 v) (hit-box-x hb)
@@ -1207,14 +1632,55 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                        (scrub-waveform-at v lx)
                        (ui-invalidate v)
                        (return-from ui-handle-pointer (values t v)))
-                      ((:send-aux1 :send-aux2)
-                       (setf (view-drag-kind v) k
+                      (:send-slider
+                       (setf (view-drag-kind v) :send-slider
                              (view-drag-idx v) a1
+                             (view-drag-bus v) a2
                              (view-drag-x0 v) (hit-box-x hb)
                              (view-drag-w v) (hit-box-w hb))
                        (update-drag v lx ly)
                        (ui-invalidate v)
                        (return-from ui-handle-pointer (values t v)))
+                      (:bus-gain
+                       (setf (view-drag-kind v) :bus-gain
+                             (view-drag-idx v) 0
+                             (view-drag-bus v) a1
+                             (view-drag-x0 v) (hit-box-x hb)
+                             (view-drag-w v) (hit-box-w hb))
+                       (update-drag v lx ly)
+                       (ui-invalidate v)
+                       (return-from ui-handle-pointer (values t v)))
+                      (:open-sends
+                       (setf (view-patch-idx v) -1)
+                       (if (= (view-sends-idx v) a1)
+                           (setf (view-sends-idx v) -1)
+                           (setf (view-sends-idx v) a1
+                                 (view-sends-x v) (hit-box-x hb)
+                                 (view-sends-y v) (+ (hit-box-y hb) (hit-box-h hb) 3))))
+                      (:clear-track-sends
+                       (s:clear-track-aux-sends reel a1))
+                      ((:toggle-router :open-router-from-sends :open-router-bus)
+                       (setf (view-patch-idx v) -1
+                             (view-sends-idx v) -1
+                             (view-router-open-p v) (if (eq k :toggle-router)
+                                                        (not (view-router-open-p v))
+                                                        t))
+                       (when (view-router-open-p v)
+                         (setf (view-router-layer v) (s:session-layer reel))))
+                      (:close-router
+                       (commit-rename v)
+                       (setf (view-router-open-p v) nil))
+                      (:router-layer
+                       (let ((sym (svref +layer-ids+ a1)))
+                         (when sym (setf (view-router-layer v) sym))))
+                      (:rename-bus
+                       (let ((ab (s:session-aux-bus reel a1)))
+                         (setf (view-rename-idx v) -1
+                               (view-rename-bus v) a1
+                               (view-rename-buf v) (copy-seq (s:aux-bus-name ab)))))
+                      (:toggle-aux-mono (s:toggle-aux-mono reel a1))
+                      (:toggle-aux-pre (s:toggle-aux-pre reel a1))
+                      (:cycle-aux-return (s:cycle-aux-return-track reel a1 1))
                       ((:fader :master-fader)
                        (setf (view-drag-kind v) k
                              (view-drag-idx v) a1
@@ -1319,22 +1785,24 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
   (let ((v (app-view app)))
     (if (and (= state 1) (integerp ks))
         (let ((reel (view-reel v)))
-          ;; Inline track rename keyboard capture
-          (when (>= (view-rename-idx v) 0)
+          ;; Inline track or Aux bus rename keyboard capture
+          (when (or (>= (view-rename-idx v) 0) (>= (view-rename-bus v) 0))
             (handler-case
                 (cond
                   ((= ks #xff0d) ; Return
                    (commit-rename v))
                   ((= ks #xff1b) ; Escape
                    (setf (view-rename-idx v) -1
+                         (view-rename-bus v) -1
                          (view-rename-buf v) ""))
                   ((= ks #xff08) ; Backspace
                    (let ((buf (view-rename-buf v)))
                      (when (plusp (length buf))
                        (setf (view-rename-buf v) (subseq buf 0 (1- (length buf)))))))
                   ((and (<= 32 ks 126) (not (logtest #x4c mods)))
-                   (let ((buf (view-rename-buf v)))
-                     (when (< (length buf) 24)
+                   (let ((buf (view-rename-buf v))
+                         (lim (if (>= (view-rename-bus v) 0) 12 24)))
+                     (when (< (length buf) lim)
                        (setf (view-rename-buf v)
                              (concatenate 'string buf (string (code-char ks))))))))
               (error (e)
@@ -1342,9 +1810,12 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
             (ui-invalidate v)
             (return-from win:app-handle-key t))
 
-          ;; Escape dismisses floating Patch Popover
-          (when (and (= ks #xff1b) (>= (view-patch-idx v) 0))
-            (setf (view-patch-idx v) -1)
+          ;; Escape dismisses Patchbay Matrix, Sends Popover, or Source Patch Popover
+          (when (and (= ks #xff1b)
+                     (or (view-router-open-p v) (>= (view-sends-idx v) 0) (>= (view-patch-idx v) 0)))
+            (setf (view-router-open-p v) nil
+                  (view-sends-idx v) -1
+                  (view-patch-idx v) -1)
             (ui-invalidate v)
             (return-from win:app-handle-key t))
 
@@ -1357,6 +1828,12 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                       ((= ks (char-code #\0)) (s:return-to-zero reel))
                       ((= ks #xff51) (s:rewind-jump reel 5))  ; Left arrow
                       ((= ks #xff53) (s:forward-jump reel 5)) ; Right arrow
+                      ((or (= ks (char-code #\p)) (= ks (char-code #\P)))
+                       (setf (view-patch-idx v) -1
+                             (view-sends-idx v) -1
+                             (view-router-open-p v) (not (view-router-open-p v)))
+                       (when (view-router-open-p v)
+                         (setf (view-router-layer v) (s:session-layer reel))))
                       ((or (= ks (char-code #\w)) (= ks (char-code #\W)))
                        (setf (s:session-waveform-open-p reel)
                              (not (s:session-waveform-open-p reel)))
@@ -1476,7 +1953,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
 (defun deftape-package-version ()
   "Return the active DEFTAPE Tier 2 package SemVer string."
-  "0.2.1")
+  "0.3.0")
 
 (defun deftape-package-self-check ()
   "Headlessly verify DEFTAPE UI instantiation, PS1/PS2 3D deck rendering, sprite atlas,

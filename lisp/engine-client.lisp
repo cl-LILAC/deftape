@@ -4,7 +4,7 @@
 (in-package #:deftape.engine)
 
 (defconstant +max-tracks+ 36)
-(defconstant +max-aux-buses+ 2)
+(defconstant +max-aux-buses+ 8)
 (defconstant +sample-rate+ 48000)
 
 (defconstant +src-none+ 0)
@@ -408,17 +408,17 @@ For private (non-shared) engines or when :SHUTDOWN T is passed, stops the daemon
          (not (zerop (sb-sys:sap-ref-8 sap (+ 360 track)))))))
 
 (defun engine-aux-peak-l (eng bus)
-  "Read atomic stereo left peak for Aux bus BUS (0=Octa A/B, 1=Octa C/D) without allocating."
+  "Read atomic stereo left peak for Aux bus BUS (0..7) without allocating."
   (let ((sap (and eng (engine-client-shm-sap eng))))
     (if (and sap (<= 0 bus (1- +max-aux-buses+)))
         (sb-sys:sap-ref-single sap (+ 396 (* bus 4)))
         0.0f0)))
 
 (defun engine-aux-peak-r (eng bus)
-  "Read atomic stereo right peak for Aux bus BUS (0=Octa A/B, 1=Octa C/D) without allocating."
+  "Read atomic stereo right peak for Aux bus BUS (0..7) without allocating."
   (let ((sap (and eng (engine-client-shm-sap eng))))
     (if (and sap (<= 0 bus (1- +max-aux-buses+)))
-        (sb-sys:sap-ref-single sap (+ 404 (* bus 4)))
+        (sb-sys:sap-ref-single sap (+ 428 (* bus 4)))
         0.0f0)))
 
 ;;; ---------------------------------------------------------------------------
@@ -460,16 +460,22 @@ For private (non-shared) engines or when :SHUTDOWN T is passed, stops the daemon
 (defun engine-set-track-stereo-head (eng track stereo-p)
   (send-cmd eng "STEREO ~d ~d" track (if stereo-p 1 0)))
 (defun engine-set-track-aux-send (eng track bus level)
-  "Set track TRACK's send level [0..1] into stereo Aux bus BUS (0=Octa A/B, 1=Octa C/D)."
+  "Set track TRACK's send level [0..1] into Aux bus BUS (0..7)."
   (send-cmd eng "AUX_SEND ~d ~d ~,4f" track bus (coerce level 'single-float)))
 (defun engine-set-aux-gain (eng bus gain)
-  "Set master output gain [0..1.5] of stereo Aux bus BUS."
+  "Set master output gain [0..1.5] of Aux bus BUS."
   (send-cmd eng "AUX_GAIN ~d ~,4f" bus (coerce gain 'single-float)))
 (defun engine-set-aux-pre (eng bus pre-p)
   "Set Aux bus BUS pre-fader (PRE-P true) or post-fader (NIL)."
   (send-cmd eng "AUX_PRE ~d ~d" bus (if pre-p 1 0)))
+(defun engine-set-aux-mono (eng bus mono-p)
+  "Set Aux bus BUS to mono single-jack summing (MONO-P true) or stereo pair (NIL)."
+  (send-cmd eng "AUX_MONO ~d ~d" bus (if mono-p 1 0)))
+(defun engine-set-aux-return-track (eng bus track-idx)
+  "Associate hardware return track TRACK-IDX (-1 disables) with Aux bus BUS for RT feedback guard."
+  (send-cmd eng "AUX_RETURN ~d ~d" bus (if (and (integerp track-idx) (>= track-idx 0)) track-idx -1)))
 (defun engine-set-aux-out-pair (eng bus start-aux)
-  "Route stereo Aux bus BUS to AF16Rig playback_AUX<START-AUX>/<START-AUX+1> (-1 disables)."
+  "Route Aux bus BUS to AF16Rig playback_AUX<START-AUX>[/<START-AUX+1>] (-1 disables)."
   (send-cmd eng "AUX_ROUTE ~d ~d" bus start-aux))
 
 (defun engine-set-master-gain (eng gain)

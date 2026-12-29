@@ -34,6 +34,46 @@
   "Construct a TRACK-WAVE instance."
   (apply #'make-instance 'track-wave args))
 
+(defparameter *default-aux-bus-specs*
+  #(("OCTA A/B" 2 t nil)
+    ("OCTA C/D" 4 t nil)
+    ("REVERB"   6 t nil)
+    ("AUX 4"   -1 t nil)
+    ("AUX 5"   -1 t nil)
+    ("AUX 6"   -1 t nil)
+    ("AUX 7"   -1 t nil)
+    ("AUX 8"   -1 t nil)))
+
+(defclass aux-bus-state ()
+  ((index        :initarg :index        :initform 0        :accessor aux-bus-index)
+   (name         :initarg :name         :initform "AUX"    :accessor aux-bus-name)
+   (gain         :initarg :gain         :initform 1.0f0    :accessor aux-bus-gain)
+   (pre-p        :initarg :pre-p        :initform t        :accessor aux-bus-pre-p)
+   (mono-p       :initarg :mono-p       :initform nil      :accessor aux-bus-mono-p)
+   (out-pair     :initarg :out-pair     :initform -1       :accessor aux-bus-out-pair)
+   (return-track :initarg :return-track :initform -1       :accessor aux-bus-return-track)
+   (peak-l       :initarg :peak-l       :initform 0.0f0    :accessor aux-bus-peak-l)
+   (peak-r       :initarg :peak-r       :initform 0.0f0    :accessor aux-bus-peak-r)
+   ;; Cached ASCII labels for 0 B steady-state UI paint
+   (route-text   :initarg :route-text   :initform "AUX OFF" :accessor aux-bus-route-text)
+   (pill-text    :initarg :pill-text    :initform "AUX OFF" :accessor aux-bus-pill-text)
+   (target-text  :initarg :target-text  :initform "OFF"     :accessor aux-bus-target-text)
+   (return-text  :initarg :return-text  :initform "RET:--"  :accessor aux-bus-return-text)
+   (gain-text    :initarg :gain-text    :initform "100%"    :accessor aux-bus-gain-text))
+  (:documentation "Configurable hardware Aux Send bus (Stereo pair or Mono jack, Pre/Post, optional Return track guard)."))
+
+(defun make-aux-bus-state (&rest args)
+  "Construct an AUX-BUS-STATE instance."
+  (apply #'make-instance 'aux-bus-state args))
+
+(defun make-default-aux-buses ()
+  "Construct the default 8 hardware Aux Send bus vector (OCTA A/B 3-4, OCTA C/D 5-6, REVERB 7-8, AUX 4..8 OFF)."
+  (let ((vec (make-array eng:+max-aux-buses+)))
+    (dotimes (b eng:+max-aux-buses+ vec)
+      (destructuring-bind (nm pair pre mono) (aref *default-aux-bus-specs* b)
+        (setf (svref vec b)
+              (make-aux-bus-state :index b :name nm :out-pair pair :pre-p pre :mono-p mono))))))
+
 (defclass track-state ()
   ((index          :initarg :index          :initform 0           :accessor track-state-index)
    (name           :initarg :name           :initform ""          :accessor track-state-name)
@@ -52,6 +92,12 @@
    (pan            :initarg :pan            :initform 0.0f0       :accessor track-state-pan)
    (aux1-send      :initarg :aux1-send      :initform 0.0f0       :accessor track-state-aux1-send)
    (aux2-send      :initarg :aux2-send      :initform 0.0f0       :accessor track-state-aux2-send)
+   (aux-sends      :initarg :aux-sends
+                   :initform (make-array eng:+max-aux-buses+ :element-type 'single-float :initial-element 0.0f0)
+                   :accessor track-state-aux-sends)
+   (aux-send-texts :initarg :aux-send-texts
+                   :initform (make-array eng:+max-aux-buses+ :initial-element "--")
+                   :accessor track-state-aux-send-texts)
    ;; Live telemetry (updated in place without allocating)
    (peak           :initarg :peak           :initform 0.0f0       :accessor track-state-peak)
    (peak-hold      :initarg :peak-hold      :initform 0.0f0       :accessor track-state-peak-hold)
@@ -61,6 +107,23 @@
    (stereo-num-text :initarg :stereo-num-text :initform "01-02"   :accessor track-state-stereo-num-text)
    (db-text        :initarg :db-text        :initform "0.0 dB"    :accessor track-state-db-text))
   (:documentation "Per-channel strip state and live metering telemetry for one of 36 DEFTAPE tracks."))
+
+(defun track-aux-send (tr bus)
+  "Return single-float send level [0..1] from track TR to Aux bus BUS (0..7), hot-reload safe."
+  (declare (type fixnum bus))
+  (let ((vec (track-state-aux-sends tr)))
+    (if (and vec (< bus (length vec)))
+        (aref (the (simple-array single-float (*)) vec) bus)
+        (cond ((= bus 0) (the single-float (track-state-aux1-send tr)))
+              ((= bus 1) (the single-float (track-state-aux2-send tr)))
+              (t 0.0f0)))))
+
+(defun track-aux-send-text (tr bus)
+  "Return cached ASCII percentage label for track TR's send to Aux bus BUS (0 B read)."
+  (let ((vec (track-state-aux-send-texts tr)))
+    (if (and vec (<= 0 bus (1- (length vec))))
+        (svref vec bus)
+        "--")))
 
 (defun make-track-state (&rest args)
   "Construct a TRACK-STATE instance."
@@ -113,7 +176,8 @@
    (master-mono-p     :initarg :master-mono-p     :initform nil            :accessor session-master-mono-p)
    (master-peak-l     :initarg :master-peak-l     :initform 0.0f0          :accessor session-master-peak-l)
    (master-peak-r     :initarg :master-peak-r     :initform 0.0f0          :accessor session-master-peak-r)
-   ;; Stereo Aux Send Buses (default: Aux1 -> Out 3-4 Octa A/B, Aux2 -> Out 5-6 Octa C/D)
+   ;; 8 Configurable Stereo/Mono Aux Send Buses (plus aux1/aux2 compatibility mirrors)
+   (aux-buses         :initarg :aux-buses         :initform (make-default-aux-buses) :accessor session-aux-buses)
    (aux1-name         :initarg :aux1-name         :initform "OCTA A/B"     :accessor session-aux1-name)
    (aux2-name         :initarg :aux2-name         :initform "OCTA C/D"     :accessor session-aux2-name)
    (aux1-gain         :initarg :aux1-gain         :initform 1.0f0          :accessor session-aux1-gain)
@@ -276,6 +340,15 @@
 ;;; Track / Engine Synchronization
 ;;; ---------------------------------------------------------------------------
 
+(defun session-aux-bus (sess bus)
+  "Return AUX-BUS-STATE for BUS (0..7) in SESS, lazily initializing on live hot-reload."
+  (let ((vec (session-aux-buses sess)))
+    (unless (and vec (= (length vec) eng:+max-aux-buses+))
+      (setf vec (make-default-aux-buses)
+            (session-aux-buses sess) vec)
+      (%refresh-aux-labels sess))
+    (svref vec (max 0 (min (1- eng:+max-aux-buses+) bus)))))
+
 (defun push-track-to-engine (sess idx)
   "Sync Lisp track IDX parameters down to the C RT engine atomics."
   (let ((e (session-engine sess))
@@ -289,25 +362,96 @@
       (eng:engine-set-track-mute e idx (track-state-mute-p tr))
       (eng:engine-set-track-solo e idx (track-state-solo-p tr))
       (eng:engine-set-track-stereo-head e idx (track-state-stereo-head-p tr))
-      (eng:engine-set-track-aux-send e idx 0 (track-state-aux1-send tr))
-      (eng:engine-set-track-aux-send e idx 1 (track-state-aux2-send tr)))))
+      (dotimes (b eng:+max-aux-buses+)
+        (eng:engine-set-track-aux-send e idx b (track-aux-send tr b))))))
 
-(defun aux-out-pair-label (bus pair pre-p)
-  "Format cached ASCII route label for Aux bus BUS (0=A/B, 1=C/D) and start AUX pair index."
-  (let ((tag (if (zerop bus) "A/B" "C/D"))
-        (mode (if pre-p "PRE" "PST")))
-    (if (or (null pair) (< pair 0))
-        (format nil "~a OFF" tag)
-        (format nil "~a ~d-~d ~a" tag (1+ pair) (+ pair 2) mode))))
+(defun aux-out-target-label (pair mono-p)
+  "Format crisp ASCII hardware output label for AF16Rig AUX index PAIR (0-based, -1 = OFF)."
+  (cond
+    ((or (null pair) (< pair 0)) "OFF")
+    ((>= pair 16)
+     (let ((a (- pair 15)))
+       (if mono-p
+           (format nil "ADAT ~d" a)
+           (format nil "ADAT ~d-~d" a (1+ a)))))
+    (mono-p
+     (format nil "Out ~d" (1+ pair)))
+    (t
+     (format nil "Out ~d-~d" (1+ pair) (+ pair 2)))))
+
+(defun aux-out-pair-label (bus pair pre-p &optional mono-p custom-name)
+  "Format cached ASCII route label for Aux bus BUS and start AUX index."
+  (let* ((tag (or custom-name
+                  (case bus (0 "A/B") (1 "C/D") (2 "REV") (otherwise (format nil "A~d" (1+ bus))))))
+         (mode (if pre-p "PRE" "PST")))
+    (cond
+      ((or (null pair) (< pair 0))
+       (format nil "~a OFF" tag))
+      ((>= pair 16)
+       (let ((a (- pair 15)))
+         (if mono-p
+             (format nil "~a AD~d ~a" tag a mode)
+             (format nil "~a AD~d-~d ~a" tag a (1+ a) mode))))
+      (mono-p
+       (format nil "~a ~d(M) ~a" tag (1+ pair) mode))
+      (t
+       (format nil "~a ~d-~d ~a" tag (1+ pair) (+ pair 2) mode)))))
+
+(defun aux-bus-pill-label (bus pair mono-p custom-name)
+  "Format compact 7-9 char ASCII pill label for Master bay bus summary (e.g. A/B 3-4, REV 7-8)."
+  (let ((tag (or custom-name
+                 (case bus (0 "A/B") (1 "C/D") (2 "REV") (otherwise (format nil "A~d" (1+ bus)))))))
+    (cond
+      ((or (null pair) (< pair 0)) (format nil "~a OFF" tag))
+      ((>= pair 16)
+       (let ((a (- pair 15)))
+         (if mono-p (format nil "~a A~d" tag a) (format nil "~a A~d-~d" tag a (1+ a)))))
+      (mono-p (format nil "~a ~dM" tag (1+ pair)))
+      (t (format nil "~a ~d-~d" tag (1+ pair) (+ pair 2))))))
+
+(defun %format-send-pct (v)
+  (if (<= v 0.005f0) "--" (format nil "~d%" (round (* v 100.0f0)))))
 
 (defun %refresh-aux-labels (sess)
-  (setf (session-aux1-route-text sess)
-        (aux-out-pair-label 0 (session-aux1-out-pair sess) (session-aux1-pre-p sess))
-        (session-aux2-route-text sess)
-        (aux-out-pair-label 1 (session-aux2-out-pair sess) (session-aux2-pre-p sess))))
+  (let ((buses (session-aux-buses sess))
+        (tracks (session-tracks sess)))
+    (when (and buses (= (length buses) eng:+max-aux-buses+))
+      (dotimes (b eng:+max-aux-buses+)
+        (let* ((ab (svref buses b))
+               (rt (aux-bus-return-track ab))
+               (short-tag (case b
+                            (0 (if (string= (aux-bus-name ab) "OCTA A/B") "A/B" (aux-bus-name ab)))
+                            (1 (if (string= (aux-bus-name ab) "OCTA C/D") "C/D" (aux-bus-name ab)))
+                            (2 (if (string= (aux-bus-name ab) "REVERB")   "REV" (aux-bus-name ab)))
+                            (otherwise (aux-bus-name ab)))))
+          (setf (aux-bus-target-text ab) (aux-out-target-label (aux-bus-out-pair ab) (aux-bus-mono-p ab))
+                (aux-bus-route-text ab)  (aux-out-pair-label b (aux-bus-out-pair ab) (aux-bus-pre-p ab)
+                                                             (aux-bus-mono-p ab) short-tag)
+                (aux-bus-pill-text ab)   (aux-bus-pill-label b (aux-bus-out-pair ab) (aux-bus-mono-p ab) short-tag)
+                (aux-bus-gain-text ab)   (format nil "~d%" (round (* (aux-bus-gain ab) 100.0f0)))
+                (aux-bus-return-text ab)
+                (if (and (integerp rt) (<= 0 rt (1- eng:+max-tracks+)) tracks (svref tracks rt))
+                    (let ((tr (svref tracks rt)))
+                      (format nil "R:~a" (if (track-state-stereo-head-p tr)
+                                             (track-state-stereo-num-text tr)
+                                             (track-state-num-text tr))))
+                    "RET:--"))))
+      ;; Keep aux1/aux2 compatibility slots mirrored with Bus 0 & Bus 1
+      (let ((b0 (svref buses 0))
+            (b1 (svref buses 1)))
+        (setf (session-aux1-name sess)       (aux-bus-name b0)
+              (session-aux1-gain sess)       (aux-bus-gain b0)
+              (session-aux1-pre-p sess)      (aux-bus-pre-p b0)
+              (session-aux1-out-pair sess)   (aux-bus-out-pair b0)
+              (session-aux1-route-text sess) (aux-bus-route-text b0)
+              (session-aux2-name sess)       (aux-bus-name b1)
+              (session-aux2-gain sess)       (aux-bus-gain b1)
+              (session-aux2-pre-p sess)      (aux-bus-pre-p b1)
+              (session-aux2-out-pair sess)   (aux-bus-out-pair b1)
+              (session-aux2-route-text sess) (aux-bus-route-text b1))))))
 
 (defun sync-all-to-engine (sess)
-  "Sync all track, aux bus, and master parameters from SESS to its native C engine."
+  "Sync all track, 8 aux bus, and master parameters from SESS to its native C engine."
   (let ((e (session-engine sess)))
     (%refresh-aux-labels sess)
     (when e
@@ -316,12 +460,13 @@
       (eng:engine-set-master-gain e (session-master-gain sess))
       (eng:engine-set-master-dim e (session-master-dim-p sess))
       (eng:engine-set-master-mono e (session-master-mono-p sess))
-      (eng:engine-set-aux-gain e 0 (session-aux1-gain sess))
-      (eng:engine-set-aux-gain e 1 (session-aux2-gain sess))
-      (eng:engine-set-aux-pre e 0 (session-aux1-pre-p sess))
-      (eng:engine-set-aux-pre e 1 (session-aux2-pre-p sess))
-      (eng:engine-set-aux-out-pair e 0 (session-aux1-out-pair sess))
-      (eng:engine-set-aux-out-pair e 1 (session-aux2-out-pair sess)))))
+      (dotimes (b eng:+max-aux-buses+)
+        (let ((ab (session-aux-bus sess b)))
+          (eng:engine-set-aux-gain e b (aux-bus-gain ab))
+          (eng:engine-set-aux-pre e b (aux-bus-pre-p ab))
+          (eng:engine-set-aux-mono e b (aux-bus-mono-p ab))
+          (eng:engine-set-aux-return-track e b (aux-bus-return-track ab))
+          (eng:engine-set-aux-out-pair e b (aux-bus-out-pair ab)))))))
 
 (defun refresh-pw-catalog (sess)
   "Refresh cached PipeWire sources, sinks, track source labels, and status line."
@@ -365,6 +510,8 @@
 
 (defun save-reel (sess)
   "Persist SESS as a clean, human-readable S-expression in reel.lisp."
+  (unless (session-root-dir sess)
+    (return-from save-reel nil))
   (let ((path (reel-file-path (session-root-dir sess))))
     (ensure-directories-exist path)
     (let ((form
@@ -378,12 +525,15 @@
               :master-gain ,(session-master-gain sess)
               :master-dim ,(session-master-dim-p sess)
               :master-mono ,(session-master-mono-p sess)
-              :aux1-gain ,(session-aux1-gain sess)
-              :aux2-gain ,(session-aux2-gain sess)
-              :aux1-pre ,(session-aux1-pre-p sess)
-              :aux2-pre ,(session-aux2-pre-p sess)
-              :aux1-out-pair ,(session-aux1-out-pair sess)
-              :aux2-out-pair ,(session-aux2-out-pair sess)
+              :aux-buses ,(loop for b below eng:+max-aux-buses+
+                                for ab = (session-aux-bus sess b)
+                                collect (list :index b
+                                              :name (aux-bus-name ab)
+                                              :gain (aux-bus-gain ab)
+                                              :pre (aux-bus-pre-p ab)
+                                              :mono (aux-bus-mono-p ab)
+                                              :out-pair (aux-bus-out-pair ab)
+                                              :return-track (aux-bus-return-track ab)))
               :memo-1 ,(session-memo-1 sess)
               :memo-2 ,(session-memo-2 sess)
               :takes ,(loop for tk in (session-takes sess)
@@ -404,8 +554,8 @@
                                            :gain (track-state-gain tr)
                                            :trim (track-state-trim tr)
                                            :pan (track-state-pan tr)
-                                           :aux1 (track-state-aux1-send tr)
-                                           :aux2 (track-state-aux2-send tr))))))
+                                           :aux-sends (loop for b below eng:+max-aux-buses+
+                                                            collect (track-aux-send tr b)))))))
       (with-open-file (out path :direction :output :if-exists :supersede :if-does-not-exist :create)
         (with-standard-io-syntax
           (let ((*print-readably* nil)
@@ -440,18 +590,40 @@
                   (session-master-db-text sess) (gain-to-db-string (session-master-gain sess))))
           (setf (session-master-dim-p sess) (not (null (getf pl :master-dim)))
                 (session-master-mono-p sess) (not (null (getf pl :master-mono))))
-          (when (numberp (getf pl :aux1-gain))
-            (setf (session-aux1-gain sess) (coerce (getf pl :aux1-gain) 'single-float)))
-          (when (numberp (getf pl :aux2-gain))
-            (setf (session-aux2-gain sess) (coerce (getf pl :aux2-gain) 'single-float)))
-          (when (member :aux1-pre pl)
-            (setf (session-aux1-pre-p sess) (not (null (getf pl :aux1-pre)))))
-          (when (member :aux2-pre pl)
-            (setf (session-aux2-pre-p sess) (not (null (getf pl :aux2-pre)))))
-          (when (integerp (getf pl :aux1-out-pair))
-            (setf (session-aux1-out-pair sess) (getf pl :aux1-out-pair)))
-          (when (integerp (getf pl :aux2-out-pair))
-            (setf (session-aux2-out-pair sess) (getf pl :aux2-out-pair)))
+          ;; Load 8 configurable Aux buses (with backward compatibility for v0.2 :aux1-*/:aux2-*)
+          (let ((aux-list (getf pl :aux-buses)))
+            (if (listp aux-list)
+                (dolist (ap aux-list)
+                  (let ((bi (getf ap :index)))
+                    (when (and (integerp bi) (<= 0 bi (1- eng:+max-aux-buses+)))
+                      (let ((ab (session-aux-bus sess bi)))
+                        (when (stringp (getf ap :name))
+                          (setf (aux-bus-name ab) (getf ap :name)))
+                        (when (numberp (getf ap :gain))
+                          (setf (aux-bus-gain ab) (coerce (getf ap :gain) 'single-float)))
+                        (when (member :pre ap)
+                          (setf (aux-bus-pre-p ab) (not (null (getf ap :pre)))))
+                        (when (member :mono ap)
+                          (setf (aux-bus-mono-p ab) (not (null (getf ap :mono)))))
+                        (when (integerp (getf ap :out-pair))
+                          (setf (aux-bus-out-pair ab) (getf ap :out-pair)))
+                        (when (integerp (getf ap :return-track))
+                          (setf (aux-bus-return-track ab) (getf ap :return-track)))))))
+                ;; Legacy v0.2 fallback
+                (let ((b0 (session-aux-bus sess 0))
+                      (b1 (session-aux-bus sess 1)))
+                  (when (numberp (getf pl :aux1-gain))
+                    (setf (aux-bus-gain b0) (coerce (getf pl :aux1-gain) 'single-float)))
+                  (when (numberp (getf pl :aux2-gain))
+                    (setf (aux-bus-gain b1) (coerce (getf pl :aux2-gain) 'single-float)))
+                  (when (member :aux1-pre pl)
+                    (setf (aux-bus-pre-p b0) (not (null (getf pl :aux1-pre)))))
+                  (when (member :aux2-pre pl)
+                    (setf (aux-bus-pre-p b1) (not (null (getf pl :aux2-pre)))))
+                  (when (integerp (getf pl :aux1-out-pair))
+                    (setf (aux-bus-out-pair b0) (getf pl :aux1-out-pair)))
+                  (when (integerp (getf pl :aux2-out-pair))
+                    (setf (aux-bus-out-pair b1) (getf pl :aux2-out-pair))))))
           (%refresh-aux-labels sess)
           (when (integerp (getf pl :memo-1))
             (setf (session-memo-1 sess) (max 0 (getf pl :memo-1))))
@@ -491,10 +663,28 @@
                     (setf (track-state-trim tr) (coerce (getf tp :trim) 'single-float)))
                   (when (numberp (getf tp :pan))
                     (setf (track-state-pan tr) (coerce (getf tp :pan) 'single-float)))
-                  (when (numberp (getf tp :aux1))
-                    (setf (track-state-aux1-send tr) (coerce (getf tp :aux1) 'single-float)))
-                  (when (numberp (getf tp :aux2))
-                    (setf (track-state-aux2-send tr) (coerce (getf tp :aux2) 'single-float))))))))))))
+                  (let ((sends (getf tp :aux-sends))
+                        (svec (track-state-aux-sends tr))
+                        (tvec (track-state-aux-send-texts tr)))
+                    (if (listp sends)
+                        (loop for v in sends
+                              for b from 0 below eng:+max-aux-buses+
+                              when (numberp v) do
+                                (let ((fv (max 0.0f0 (min 1.0f0 (coerce v 'single-float)))))
+                                  (setf (aref svec b) fv
+                                        (svref tvec b) (%format-send-pct fv))
+                                  (when (= b 0) (setf (track-state-aux1-send tr) fv))
+                                  (when (= b 1) (setf (track-state-aux2-send tr) fv))))
+                        (progn
+                          (when (numberp (getf tp :aux1))
+                            (let ((fv (max 0.0f0 (min 1.0f0 (coerce (getf tp :aux1) 'single-float)))))
+                              (setf (aref svec 0) fv (svref tvec 0) (%format-send-pct fv)
+                                    (track-state-aux1-send tr) fv)))
+                          (when (numberp (getf tp :aux2))
+                            (let ((fv (max 0.0f0 (min 1.0f0 (coerce (getf tp :aux2) 'single-float)))))
+                              (setf (aref svec 1) fv (svref tvec 1) (%format-send-pct fv)
+                                    (track-state-aux2-send tr) fv))))))))))
+          (%refresh-aux-labels sess))))))
 
 (defun default-reel-directory ()
   (let ((env (sb-ext:posix-getenv "DEFTAPE_DATA")))
@@ -525,6 +715,7 @@
           (session-active-take-id sess) 1
           (session-take-peaks-dirty-p sess) nil)
     (frames-to-vfd-into 0 eng:+sample-rate+ (session-vfd-text sess))
+    (%refresh-aux-labels sess)
     (refresh-cached-counts sess)
     sess))
 
@@ -626,8 +817,8 @@
                 (session-rate-text sess)
                 (cond
                   (recording (format nil "REC DISK ~,2f MB/s" (/ mbps-c 100.0f0)))
-                  (playing "PLAY · 0 xruns")
-                  (t "STOP · 0 B idle")))
+                  (playing "PLAY | 0 xruns")
+                  (t "STOP | 0 B idle")))
           (setf changed t)))
       (dotimes (i eng:+max-tracks+)
         (let* ((tr (svref tracks i))
@@ -646,25 +837,27 @@
                 (setf (track-state-peak-hold tr) (max pk (- old-hold 0.015f0))
                       changed t)))))
       (let ((ml (eng:engine-master-peak-l e))
-            (mr (eng:engine-master-peak-r e))
-            (a1l (eng:engine-aux-peak-l e 0))
-            (a1r (eng:engine-aux-peak-r e 0))
-            (a2l (eng:engine-aux-peak-l e 1))
-            (a2r (eng:engine-aux-peak-r e 1)))
+            (mr (eng:engine-master-peak-r e)))
         (when (or (> (abs (- ml (session-master-peak-l sess))) 0.004f0)
                   (> (abs (- mr (session-master-peak-r sess))) 0.004f0))
           (setf (session-master-peak-l sess) ml
                 (session-master-peak-r sess) mr
-                changed t))
-        (when (or (> (abs (- a1l (session-aux1-peak-l sess))) 0.004f0)
-                  (> (abs (- a1r (session-aux1-peak-r sess))) 0.004f0)
-                  (> (abs (- a2l (session-aux2-peak-l sess))) 0.004f0)
-                  (> (abs (- a2r (session-aux2-peak-r sess))) 0.004f0))
-          (setf (session-aux1-peak-l sess) a1l
-                (session-aux1-peak-r sess) a1r
-                (session-aux2-peak-l sess) a2l
-                (session-aux2-peak-r sess) a2r
                 changed t)))
+      (let ((buses (session-aux-buses sess)))
+        (when (and buses (= (length buses) eng:+max-aux-buses+))
+          (dotimes (b eng:+max-aux-buses+)
+            (let ((ab (svref buses b))
+                  (al (eng:engine-aux-peak-l e b))
+                  (ar (eng:engine-aux-peak-r e b)))
+              (when (or (> (abs (- al (the single-float (aux-bus-peak-l ab)))) 0.004f0)
+                        (> (abs (- ar (the single-float (aux-bus-peak-r ab)))) 0.004f0))
+                (setf (aux-bus-peak-l ab) al
+                      (aux-bus-peak-r ab) ar
+                      changed t)
+                (when (= b 0)
+                  (setf (session-aux1-peak-l sess) al (session-aux1-peak-r sess) ar))
+                (when (= b 1)
+                  (setf (session-aux2-peak-l sess) al (session-aux2-peak-r sess) ar)))))))
       (when (and (>= (session-flash-track sess) 0)
                  (> (get-internal-real-time) (session-flash-until sess)))
         (setf (session-flash-track sess) -1
@@ -976,65 +1169,163 @@
     (setf (track-state-pan tr) v)
     (push-track-to-engine sess idx)))
 
+(defun track-return-guard-p (sess track-idx bus)
+  "Return T if TRACK-IDX (or its stereo head) is tagged as Aux bus BUS's hardware return track."
+  (when (and (<= 0 track-idx (1- eng:+max-tracks+)) (<= 0 bus (1- eng:+max-aux-buses+)))
+    (let* ((ab (session-aux-bus sess bus))
+           (rt (aux-bus-return-track ab)))
+      (and (integerp rt) (>= rt 0)
+           (or (= rt track-idx)
+               (and (> track-idx 0)
+                    (track-state-stereo-head-p (svref (session-tracks sess) (1- track-idx)))
+                    (= rt (1- track-idx))))))))
+
+(defun %set-track-send-slot! (tr bus v)
+  (let ((svec (track-state-aux-sends tr))
+        (tvec (track-state-aux-send-texts tr)))
+    (unless (and svec (= (length svec) eng:+max-aux-buses+))
+      (setf svec (make-array eng:+max-aux-buses+ :element-type 'single-float :initial-element 0.0f0)
+            (track-state-aux-sends tr) svec))
+    (unless (and tvec (= (length tvec) eng:+max-aux-buses+))
+      (setf tvec (make-array eng:+max-aux-buses+ :initial-element "--")
+            (track-state-aux-send-texts tr) tvec))
+    (setf (aref (the (simple-array single-float (*)) svec) bus) v
+          (svref tvec bus) (%format-send-pct v))
+    (when (= bus 0) (setf (track-state-aux1-send tr) v))
+    (when (= bus 1) (setf (track-state-aux2-send tr) v))))
+
 (defun set-track-aux-send (sess idx bus val)
-  "Set track IDX's send level [0..1] to stereo Aux bus BUS (0=Octa A/B, 1=Octa C/D)."
+  "Set track IDX's send level [0..1] to Aux bus BUS (0..7), enforcing feedback guard."
   (when (and (<= 0 idx (1- eng:+max-tracks+)) (<= 0 bus (1- eng:+max-aux-buses+)))
+    (when (track-return-guard-p sess idx bus)
+      (set-toast sess (format nil "Feedback guard: Ch ~2,'0d is ~a return!" (1+ idx) (aux-bus-name (session-aux-bus sess bus))))
+      (return-from set-track-aux-send nil))
     (let* ((v (max 0.0f0 (min 1.0f0 (coerce val 'single-float))))
            (tracks (session-tracks sess))
            (tr (svref tracks idx)))
-      (if (zerop bus)
-          (setf (track-state-aux1-send tr) v)
-          (setf (track-state-aux2-send tr) v))
+      (%set-track-send-slot! tr bus v)
       (when (and (track-state-stereo-head-p tr) (< (1+ idx) eng:+max-tracks+))
-        (let ((mate (svref tracks (1+ idx))))
-          (if (zerop bus)
-              (setf (track-state-aux1-send mate) v)
-              (setf (track-state-aux2-send mate) v))))
+        (%set-track-send-slot! (svref tracks (1+ idx)) bus v))
       (when (session-engine sess)
         (eng:engine-set-track-aux-send (session-engine sess) idx bus v)))))
 
+(defun clear-track-aux-sends (sess idx)
+  "Zero all 8 Aux sends on track IDX."
+  (dotimes (b eng:+max-aux-buses+)
+    (unless (track-return-guard-p sess idx b)
+      (set-track-aux-send sess idx b 0.0f0)))
+  (save-reel sess))
+
 (defun set-aux-gain (sess bus val)
-  "Set stereo Aux bus BUS master output gain [0..1.5]."
+  "Set Aux bus BUS (0..7) master output gain [0..1.5]."
   (when (<= 0 bus (1- eng:+max-aux-buses+))
-    (let ((v (max 0.0f0 (min 1.5f0 (coerce val 'single-float)))))
-      (if (zerop bus)
-          (setf (session-aux1-gain sess) v)
-          (setf (session-aux2-gain sess) v))
+    (let ((v (max 0.0f0 (min 1.5f0 (coerce val 'single-float))))
+          (ab (session-aux-bus sess bus)))
+      (setf (aux-bus-gain ab) v)
+      (%refresh-aux-labels sess)
       (when (session-engine sess)
         (eng:engine-set-aux-gain (session-engine sess) bus v)))))
 
-(defun toggle-aux-pre (sess bus)
-  "Toggle pre-fader vs post-fader mode on stereo Aux bus BUS."
+(defun rename-aux-bus (sess bus new-name)
+  "Rename Aux bus BUS (0..7) and persist to reel.lisp (auto-syncs to Roto-Control OLEDs)."
   (when (<= 0 bus (1- eng:+max-aux-buses+))
-    (let ((pre (if (zerop bus)
-                   (setf (session-aux1-pre-p sess) (not (session-aux1-pre-p sess)))
-                   (setf (session-aux2-pre-p sess) (not (session-aux2-pre-p sess))))))
+    (let* ((clean (string-trim '(#\Space #\Tab #\Newline #\Return) (or new-name "")))
+           (final (if (plusp (length clean))
+                      (subseq clean 0 (min 12 (length clean)))
+                      (format nil "AUX ~d" (1+ bus))))
+           (ab (session-aux-bus sess bus)))
+      (setf (aux-bus-name ab) final)
+      (%refresh-aux-labels sess)
+      (set-toast sess (format nil "Bus ~d renamed to ~a" (1+ bus) final))
+      (save-reel sess))))
+
+(defun toggle-aux-pre (sess bus)
+  "Toggle pre-fader vs post-fader mode on Aux bus BUS (0..7)."
+  (when (<= 0 bus (1- eng:+max-aux-buses+))
+    (let* ((ab (session-aux-bus sess bus))
+           (pre (setf (aux-bus-pre-p ab) (not (aux-bus-pre-p ab)))))
       (%refresh-aux-labels sess)
       (when (session-engine sess)
         (eng:engine-set-aux-pre (session-engine sess) bus pre))
-      (set-toast sess (format nil "Aux ~a -> ~a"
-                              (if (zerop bus) "OCTA A/B" "OCTA C/D")
-                              (if pre "PRE-FADER" "POST-FADER")))
+      (set-toast sess (format nil "~a -> ~a" (aux-bus-name ab) (if pre "PRE-FADER" "POST-FADER")))
       (save-reel sess))))
 
-(defparameter *aux-out-pair-choices* #(2 4 6 8 10 12 14 -1))
-
-(defun cycle-aux-out-pair (sess bus)
-  "Cycle stereo Aux bus BUS hardware output pair on AF16Rig (Out 3-4, 5-6, 7-8, ..., Off)."
+(defun toggle-aux-mono (sess bus)
+  "Toggle Stereo pair vs Mono single-jack mode on Aux bus BUS (0..7)."
   (when (<= 0 bus (1- eng:+max-aux-buses+))
-    (let* ((cur (if (zerop bus) (session-aux1-out-pair sess) (session-aux2-out-pair sess)))
-           (pos (or (position cur *aux-out-pair-choices*) 0))
-           (nxt (aref *aux-out-pair-choices* (mod (1+ pos) (length *aux-out-pair-choices*)))))
-      (if (zerop bus)
-          (setf (session-aux1-out-pair sess) nxt)
-          (setf (session-aux2-out-pair sess) nxt))
+    (let* ((ab (session-aux-bus sess bus))
+           (mono (setf (aux-bus-mono-p ab) (not (aux-bus-mono-p ab)))))
+      ;; Snap odd jack index to even when returning to stereo pair
+      (when (and (not mono) (>= (aux-bus-out-pair ab) 0) (oddp (aux-bus-out-pair ab)))
+        (setf (aux-bus-out-pair ab) (max 2 (1- (aux-bus-out-pair ab)))))
       (%refresh-aux-labels sess)
       (when (session-engine sess)
-        (eng:engine-set-aux-out-pair (session-engine sess) bus nxt))
-      (set-toast sess (format nil "Aux ~a -> ~a"
-                              (if (zerop bus) "OCTA A/B" "OCTA C/D")
-                              (if (< nxt 0) "OFF" (format nil "AF16Rig Out ~d-~d" (1+ nxt) (+ nxt 2)))))
+        (eng:engine-set-aux-mono (session-engine sess) bus mono)
+        (eng:engine-set-aux-out-pair (session-engine sess) bus (aux-bus-out-pair ab)))
+      (set-toast sess (format nil "~a -> ~a (~a)"
+                              (aux-bus-name ab)
+                              (if mono "MONO" "STEREO")
+                              (aux-bus-target-text ab)))
       (save-reel sess))))
+
+(defparameter *aux-stereo-out-choices* #(2 4 6 8 10 12 14 16 18 20 22 24 26 28 30 -1))
+(defparameter *aux-mono-out-choices*   #(2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 -1))
+
+(defun set-aux-out-pair (sess bus pair)
+  "Explicitly route Aux bus BUS (0..7) to AF16Rig AUX index PAIR (-1 = OFF)."
+  (when (<= 0 bus (1- eng:+max-aux-buses+))
+    (let ((ab (session-aux-bus sess bus)))
+      (setf (aux-bus-out-pair ab) pair)
+      (%refresh-aux-labels sess)
+      (when (session-engine sess)
+        (eng:engine-set-aux-out-pair (session-engine sess) bus pair))
+      (set-toast sess (format nil "~a -> AF16Rig ~a" (aux-bus-name ab) (aux-bus-target-text ab)))
+      (save-reel sess))))
+
+(defun cycle-aux-out-pair (sess bus &optional (delta 1))
+  "Cycle Aux bus BUS hardware output on AF16Rig (Stereo pairs or Mono jacks, plus ADAT & OFF)."
+  (when (<= 0 bus (1- eng:+max-aux-buses+))
+    (let* ((ab (session-aux-bus sess bus))
+           (choices (if (aux-bus-mono-p ab) *aux-mono-out-choices* *aux-stereo-out-choices*))
+           (cur (aux-bus-out-pair ab))
+           (pos (or (position cur choices) (1- (length choices))))
+           (nxt (aref choices (mod (+ pos delta) (length choices)))))
+      (set-aux-out-pair sess bus nxt))))
+
+(defun set-aux-return-track (sess bus track-idx)
+  "Assign hardware return track TRACK-IDX (-1 clears) to Aux bus BUS for feedback-loop protection."
+  (when (<= 0 bus (1- eng:+max-aux-buses+))
+    (let* ((ab (session-aux-bus sess bus))
+           (clean (if (and (integerp track-idx) (<= 0 track-idx (1- eng:+max-tracks+))) track-idx -1)))
+      (setf (aux-bus-return-track ab) clean)
+      ;; Zero any existing send on that return track so activating guard immediately cuts loops
+      (when (>= clean 0)
+        (let ((tr (svref (session-tracks sess) clean)))
+          (%set-track-send-slot! tr bus 0.0f0)
+          (when (and (track-state-stereo-head-p tr) (< (1+ clean) eng:+max-tracks+))
+            (%set-track-send-slot! (svref (session-tracks sess) (1+ clean)) bus 0.0f0))
+          (when (session-engine sess)
+            (eng:engine-set-track-aux-send (session-engine sess) clean bus 0.0f0))))
+      (%refresh-aux-labels sess)
+      (when (session-engine sess)
+        (eng:engine-set-aux-return-track (session-engine sess) bus clean))
+      (set-toast sess (if (>= clean 0)
+                          (format nil "~a return guard -> Ch ~2,'0d (~a)"
+                                  (aux-bus-name ab) (1+ clean) (track-state-name (svref (session-tracks sess) clean)))
+                          (format nil "~a return guard cleared" (aux-bus-name ab))))
+      (save-reel sess))))
+
+(defun cycle-aux-return-track (sess bus &optional (delta 1))
+  "Cycle Aux bus BUS return-track assignment across -- and all non-slave channels."
+  (when (<= 0 bus (1- eng:+max-aux-buses+))
+    (let* ((tracks (session-tracks sess))
+           (opts (cons -1 (loop for i below eng:+max-tracks+
+                                unless (and (> i 0) (track-state-stereo-head-p (svref tracks (1- i))))
+                                  collect i)))
+           (cur (aux-bus-return-track (session-aux-bus sess bus)))
+           (pos (or (position cur opts) 0))
+           (nxt (nth (mod (+ pos delta) (length opts)) opts)))
+      (set-aux-return-track sess bus nxt))))
 
 (defun toggle-track-armed (sess idx)
   (let ((tr (svref (session-tracks sess) idx)))
@@ -1066,9 +1357,9 @@
           (mate (svref (session-tracks sess) (1+ idx))))
       (setf (track-state-stereo-head-p tr) (not (track-state-stereo-head-p tr)))
       (when (track-state-stereo-head-p tr)
-        (setf (track-state-patched-p mate) (track-state-patched-p tr)
-              (track-state-aux1-send mate) (track-state-aux1-send tr)
-              (track-state-aux2-send mate) (track-state-aux2-send tr)))
+        (setf (track-state-patched-p mate) (track-state-patched-p tr))
+        (dotimes (b eng:+max-aux-buses+)
+          (%set-track-send-slot! mate b (track-aux-send tr b))))
       (push-track-to-engine sess idx)
       (refresh-cached-counts sess)
       (set-toast sess (if (track-state-stereo-head-p tr)

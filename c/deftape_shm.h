@@ -65,6 +65,6 @@ _Static_assert(__builtin_offsetof(deftape_shm_t, track_peak) == 72, "offset mism
 _Static_assert(__builtin_offsetof(deftape_shm_t, track_rms) == 216, "offset mismatch");
 _Static_assert(__builtin_offsetof(deftape_shm_t, track_clipped) == 360, "offset mismatch");
 _Static_assert(__builtin_offsetof(deftape_shm_t, aux_peak_l) == 396, "offset mismatch");
-_Static_assert(__builtin_offsetof(deftape_shm_t, aux_peak_r) == 404, "offset mismatch");
+_Static_assert(__builtin_offsetof(deftape_shm_t, aux_peak_r) == 428, "offset mismatch");
 
 #endif /* DEFTAPE_SHM_H */

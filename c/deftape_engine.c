@@ -143,10 +143,12 @@ struct deftape_engine {
     _Atomic float master_peak_l;
     _Atomic float master_peak_r;
 
-    /* Stereo Aux Send Buses (0 = OCTA A/B -> Out 3-4, 1 = OCTA C/D -> Out 5-6) */
+    /* Stereo/Mono Aux Send Buses (0=OCTA A/B Out 3-4, 1=OCTA C/D Out 5-6, 2=REVERB Out 7-8, 3..7=AUX 4..8) */
     _Atomic float aux_gain[DEFTAPE_MAX_AUX_BUSES];
     _Atomic int aux_pre[DEFTAPE_MAX_AUX_BUSES];
+    _Atomic int aux_mono[DEFTAPE_MAX_AUX_BUSES];
     _Atomic int aux_out_pair[DEFTAPE_MAX_AUX_BUSES];
+    _Atomic int aux_return_track[DEFTAPE_MAX_AUX_BUSES];
     _Atomic float aux_peak_l[DEFTAPE_MAX_AUX_BUSES];
     _Atomic float aux_peak_r[DEFTAPE_MAX_AUX_BUSES];
     void *pw_aux_l[DEFTAPE_MAX_AUX_BUSES];
@@ -357,8 +359,14 @@ static void process_dsp_block(deftape_engine_t *eng,
 
     const int playing = atomic_load_explicit(&eng->playing, memory_order_acquire);
     const int recording = atomic_load_explicit(&eng->recording, memory_order_acquire);
-    const int aux0_pre = atomic_load_explicit(&eng->aux_pre[0], memory_order_relaxed);
-    const int aux1_pre = atomic_load_explicit(&eng->aux_pre[1], memory_order_relaxed);
+    int aux_pre_arr[DEFTAPE_MAX_AUX_BUSES];
+    int aux_mono_arr[DEFTAPE_MAX_AUX_BUSES];
+    int aux_ret_arr[DEFTAPE_MAX_AUX_BUSES];
+    for (int b = 0; b < DEFTAPE_MAX_AUX_BUSES; b++) {
+        aux_pre_arr[b] = atomic_load_explicit(&eng->aux_pre[b], memory_order_relaxed);
+        aux_mono_arr[b] = atomic_load_explicit(&eng->aux_mono[b], memory_order_relaxed);
+        aux_ret_arr[b] = atomic_load_explicit(&eng->aux_return_track[b], memory_order_relaxed);
+    }
 
     /* Detect any soloed track without allocation */
     int any_solo = 0;
@@ -394,10 +402,25 @@ static void process_dsp_block(deftape_engine_t *eng,
         const int mon = atomic_load_explicit(&ctrl->mon, memory_order_relaxed);
         const int mute = atomic_load_explicit(&ctrl->mute, memory_order_relaxed);
         const int solo = atomic_load_explicit(&ctrl->solo, memory_order_relaxed);
-        const float send0 = atomic_load_explicit(&ctrl->aux_send[0], memory_order_relaxed);
-        const float send1 = atomic_load_explicit(&ctrl->aux_send[1], memory_order_relaxed);
-        const int has_aux0 = (!mute && send0 > 0.0005f && aux_l && aux_r && aux_l[0] && aux_r[0]);
-        const int has_aux1 = (!mute && send1 > 0.0005f && aux_l && aux_r && aux_l[1] && aux_r[1]);
+        const int ctrl_idx = is_stereo_r ? (i - 1) : i;
+
+        int active_bus[DEFTAPE_MAX_AUX_BUSES];
+        float active_scale[DEFTAPE_MAX_AUX_BUSES];
+        int active_aux_cnt = 0;
+        if (!mute && aux_l) {
+            for (int b = 0; b < DEFTAPE_MAX_AUX_BUSES; b++) {
+                /* Feedback-loop guard: never route a bus's own return track back into that bus */
+                if (aux_ret_arr[b] >= 0 && (aux_ret_arr[b] == ctrl_idx || aux_ret_arr[b] == i)) {
+                    continue;
+                }
+                float snd = atomic_load_explicit(&ctrl->aux_send[b], memory_order_relaxed);
+                if (snd > 0.0005f && aux_l[b] && (aux_mono_arr[b] || (aux_r && aux_r[b]))) {
+                    active_bus[active_aux_cnt] = b;
+                    active_scale[active_aux_cnt] = snd * (aux_pre_arr[b] ? 1.0f : gain);
+                    active_aux_cnt++;
+                }
+            }
+        }
 
         const int audible = (!mute) && (!any_solo || solo);
         const float *in_buf = (inputs && inputs[i]) ? inputs[i] : NULL;
@@ -490,20 +513,21 @@ static void process_dsp_block(deftape_engine_t *eng,
                     out_r[off + k] += s_mix * pan_r;
                 }
 
-                /* Stereo Aux Send 1 (OCTA A/B) and Aux Send 2 (OCTA C/D):
+                /* 8 Configurable Hardware Aux Sends (Stereo/Mono, Pre/Post, Return-Guard protected):
                  * Pre-fader feeds live input + tape directly even if MON=0 or main fader is down;
                  * Post-fader scales by main fader gain. Stereo-linked tracks preserve L/R image. */
-                if (has_aux0 || has_aux1) {
+                if (active_aux_cnt > 0) {
                     float s_raw = s_in + s_play;
-                    if (has_aux0) {
-                        float v0 = s_raw * send0 * (aux0_pre ? 1.0f : gain);
-                        aux_l[0][off + k] += v0 * pan_l;
-                        aux_r[0][off + k] += v0 * pan_r;
-                    }
-                    if (has_aux1) {
-                        float v1 = s_raw * send1 * (aux1_pre ? 1.0f : gain);
-                        aux_l[1][off + k] += v1 * pan_l;
-                        aux_r[1][off + k] += v1 * pan_r;
+                    for (int ab = 0; ab < active_aux_cnt; ab++) {
+                        int b = active_bus[ab];
+                        float vb = s_raw * active_scale[ab];
+                        aux_l[b][off + k] += vb * pan_l;
+                        if (aux_r && aux_r[b]) {
+                            aux_r[b][off + k] += vb * pan_r;
+                        } else {
+                            /* Mono-only buffer without R: sum right leg into L */
+                            aux_l[b][off + k] += vb * pan_r;
+                        }
                     }
                 }
             }
@@ -552,23 +576,34 @@ static void process_dsp_block(deftape_engine_t *eng,
     atomic_store_explicit(&eng->master_peak_l, mpeak_l > pml ? mpeak_l : (pml * 0.88f + mpeak_l * 0.12f), memory_order_relaxed);
     atomic_store_explicit(&eng->master_peak_r, mpeak_r > pmr ? mpeak_r : (pmr * 0.88f + mpeak_r * 0.12f), memory_order_relaxed);
 
-    /* Aux bus output gain, safety clip & peak metering */
+    /* Aux bus output gain, optional mono sum, safety clip & peak metering */
     for (int b = 0; b < DEFTAPE_MAX_AUX_BUSES; b++) {
         float again = atomic_load_explicit(&eng->aux_gain[b], memory_order_relaxed);
+        int amono = aux_mono_arr[b];
         float apeak_l = 0.0f, apeak_r = 0.0f;
-        if (aux_l && aux_r && aux_l[b] && aux_r[b]) {
+        if (aux_l && aux_l[b]) {
             float *al_buf = aux_l[b];
-            float *ar_buf = aux_r[b];
+            float *ar_buf = (aux_r && aux_r[b]) ? aux_r[b] : NULL;
             for (uint32_t k = 0; k < nframes; k++) {
                 float l = al_buf[k] * again;
-                float r = ar_buf[k] * again;
-                if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
-                if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
-                al_buf[k] = l;
-                ar_buf[k] = r;
-                float al = fabsf(l), ar = fabsf(r);
-                if (al > apeak_l) apeak_l = al;
-                if (ar > apeak_r) apeak_r = ar;
+                float r = ar_buf ? (ar_buf[k] * again) : 0.0f;
+                if (amono) {
+                    float m = ar_buf ? (0.5f * (l + r)) : l;
+                    if (m > 1.0f) m = 1.0f; else if (m < -1.0f) m = -1.0f;
+                    al_buf[k] = m;
+                    if (ar_buf) ar_buf[k] = m;
+                    float am = fabsf(m);
+                    if (am > apeak_l) apeak_l = am;
+                    apeak_r = apeak_l;
+                } else {
+                    if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
+                    if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
+                    al_buf[k] = l;
+                    if (ar_buf) ar_buf[k] = r;
+                    float al = fabsf(l), ar = fabsf(r);
+                    if (al > apeak_l) apeak_l = al;
+                    if (ar > apeak_r) apeak_r = ar;
+                }
             }
         }
         float pal = atomic_load_explicit(&eng->aux_peak_l[b], memory_order_relaxed);
@@ -1190,11 +1225,21 @@ static int pw_engine_init(deftape_engine_t *eng) {
         NULL, 0);
     if (pdr) { pdr->track_idx = -1; pdr->is_output = 1; pdr->output_ch = 1; eng->pw_out_r = pdr; }
 
-    /* Add stereo Aux Send output ports (Aux 1 = Octa A/B, Aux 2 = Octa C/D) */
-    static const char *aux_l_names[DEFTAPE_MAX_AUX_BUSES]   = { "aux1_L", "aux2_L" };
-    static const char *aux_r_names[DEFTAPE_MAX_AUX_BUSES]   = { "aux1_R", "aux2_R" };
-    static const char *aux_l_aliases[DEFTAPE_MAX_AUX_BUSES] = { "DEFTAPE: Octa A (Aux1 L)", "DEFTAPE: Octa C (Aux2 L)" };
-    static const char *aux_r_aliases[DEFTAPE_MAX_AUX_BUSES] = { "DEFTAPE: Octa B (Aux1 R)", "DEFTAPE: Octa D (Aux2 R)" };
+    /* Add 8 Stereo/Mono Aux Send output port pairs (Aux 1=Octa A/B, Aux 2=Octa C/D, Aux 3=Reverb, Aux 4..8) */
+    static const char *aux_l_names[DEFTAPE_MAX_AUX_BUSES] = {
+        "aux1_L", "aux2_L", "aux3_L", "aux4_L", "aux5_L", "aux6_L", "aux7_L", "aux8_L"
+    };
+    static const char *aux_r_names[DEFTAPE_MAX_AUX_BUSES] = {
+        "aux1_R", "aux2_R", "aux3_R", "aux4_R", "aux5_R", "aux6_R", "aux7_R", "aux8_R"
+    };
+    static const char *aux_l_aliases[DEFTAPE_MAX_AUX_BUSES] = {
+        "DEFTAPE: Octa A (Aux1 L)", "DEFTAPE: Octa C (Aux2 L)", "DEFTAPE: Reverb L (Aux3 L)",
+        "DEFTAPE: Aux4 L", "DEFTAPE: Aux5 L", "DEFTAPE: Aux6 L", "DEFTAPE: Aux7 L", "DEFTAPE: Aux8 L"
+    };
+    static const char *aux_r_aliases[DEFTAPE_MAX_AUX_BUSES] = {
+        "DEFTAPE: Octa B (Aux1 R)", "DEFTAPE: Octa D (Aux2 R)", "DEFTAPE: Reverb R (Aux3 R)",
+        "DEFTAPE: Aux4 R", "DEFTAPE: Aux5 R", "DEFTAPE: Aux6 R", "DEFTAPE: Aux7 R", "DEFTAPE: Aux8 R"
+    };
     for (int b = 0; b < DEFTAPE_MAX_AUX_BUSES; b++) {
         filter_port_data_t *al = pw_filter_add_port(
             eng->pw_filter,
@@ -1263,8 +1308,11 @@ static deftape_engine_t *deftape_create_impl(int enable_pipewire) {
     atomic_store(&eng->master_gain, 0.75f);
     for (int b = 0; b < DEFTAPE_MAX_AUX_BUSES; b++) {
         atomic_store(&eng->aux_gain[b], 1.0f);
-        atomic_store(&eng->aux_pre[b], 1); /* Pre-fader default so live modular sends work even with MON off */
-        atomic_store(&eng->aux_out_pair[b], 2 + b * 2); /* Aux1=Out 3-4 (AUX2/3 Octa A/B), Aux2=Out 5-6 (AUX4/5 Octa C/D) */
+        atomic_store(&eng->aux_pre[b], 1);  /* Pre-fader default so live modular sends work even with MON off */
+        atomic_store(&eng->aux_mono[b], 0); /* Stereo pair default */
+        atomic_store(&eng->aux_return_track[b], -1);
+        /* Default routes: Aux1=Out 3-4 (Octa A/B), Aux2=Out 5-6 (Octa C/D), Aux3=Out 7-8 (Reverb), Aux4..8=OFF */
+        atomic_store(&eng->aux_out_pair[b], b < 3 ? (2 + b * 2) : -1);
     }
     pthread_mutex_init(&eng->take_mu, NULL);
     pthread_mutex_init(&eng->graph_mu, NULL);
@@ -1497,6 +1545,25 @@ void deftape_set_aux_gain(deftape_engine_t *eng, int bus, float gain) {
 void deftape_set_aux_pre(deftape_engine_t *eng, int bus, int pre_fader) {
     if (eng && valid_aux(bus)) atomic_store_explicit(&eng->aux_pre[bus], pre_fader ? 1 : 0, memory_order_relaxed);
 }
+static int link_aux_bus_output(deftape_engine_t *eng, int bus);
+void deftape_set_aux_mono(deftape_engine_t *eng, int bus, int mono) {
+    if (eng && valid_aux(bus)) {
+        atomic_store_explicit(&eng->aux_mono[bus], mono ? 1 : 0, memory_order_relaxed);
+        link_aux_bus_output(eng, bus);
+    }
+}
+int deftape_get_aux_mono(deftape_engine_t *eng, int bus) {
+    return (eng && valid_aux(bus)) ? atomic_load_explicit(&eng->aux_mono[bus], memory_order_relaxed) : 0;
+}
+void deftape_set_aux_return_track(deftape_engine_t *eng, int bus, int track_idx) {
+    if (eng && valid_aux(bus)) {
+        if (track_idx < 0 || track_idx >= DEFTAPE_MAX_TRACKS) track_idx = -1;
+        atomic_store_explicit(&eng->aux_return_track[bus], track_idx, memory_order_relaxed);
+    }
+}
+int deftape_get_aux_return_track(deftape_engine_t *eng, int bus) {
+    return (eng && valid_aux(bus)) ? atomic_load_explicit(&eng->aux_return_track[bus], memory_order_relaxed) : -1;
+}
 int deftape_get_aux_out_pair(deftape_engine_t *eng, int bus) {
     return (eng && valid_aux(bus)) ? atomic_load_explicit(&eng->aux_out_pair[bus], memory_order_relaxed) : -1;
 }
@@ -1510,6 +1577,7 @@ float deftape_get_aux_peak_r(deftape_engine_t *eng, int bus) {
 static int link_aux_bus_output(deftape_engine_t *eng, int bus) {
     if (!eng || !valid_aux(bus) || !eng->pw_loop) return 0;
     int start_aux = atomic_load_explicit(&eng->aux_out_pair[bus], memory_order_relaxed);
+    int is_mono = atomic_load_explicit(&eng->aux_mono[bus], memory_order_relaxed);
 
     pw_thread_loop_lock(eng->pw_loop);
     if (eng->pw_aux_link_l[bus]) { pw_proxy_destroy(eng->pw_aux_link_l[bus]); eng->pw_aux_link_l[bus] = NULL; }
@@ -1535,28 +1603,30 @@ static int link_aux_bus_output(deftape_engine_t *eng, int bus) {
             pw_graph_port_t *pt = &eng->ports[i];
             if (pt->node_id != target_sink || pt->is_output) continue;
             if (strcmp(pt->name, want_l) == 0) dst_l = pt->id;
-            else if (strcmp(pt->name, want_r) == 0) dst_r = pt->id;
+            else if (!is_mono && strcmp(pt->name, want_r) == 0) dst_r = pt->id;
         }
     }
     pthread_mutex_unlock(&eng->graph_mu);
 
-    if (!target_sink || !dst_l || !dst_r) return -1;
+    if (!target_sink || !dst_l || (!is_mono && !dst_r)) return -1;
 
     pw_thread_loop_lock(eng->pw_loop);
     uint32_t src_l = 0, src_r = 0;
-    if (find_aux_filter_port_ids_locked(eng, bus, &src_l, &src_r) == 0 && src_l && src_r) {
+    if (find_aux_filter_port_ids_locked(eng, bus, &src_l, &src_r) == 0 && src_l) {
         /* Passive=1 so an unlinked or standby aux sink never stalls DEFTAPE's master clock */
         eng->pw_aux_link_l[bus] = create_pw_link_locked(eng, eng->filter_node_id, src_l, target_sink, dst_l, 1);
-        eng->pw_aux_link_r[bus] = create_pw_link_locked(eng, eng->filter_node_id, src_r, target_sink, dst_r, 1);
+        if (!is_mono && src_r && dst_r) {
+            eng->pw_aux_link_r[bus] = create_pw_link_locked(eng, eng->filter_node_id, src_r, target_sink, dst_r, 1);
+        }
     }
     pw_thread_loop_unlock(eng->pw_loop);
-    return (eng->pw_aux_link_l[bus] && eng->pw_aux_link_r[bus]) ? 0 : -1;
+    return (eng->pw_aux_link_l[bus] && (is_mono || eng->pw_aux_link_r[bus])) ? 0 : -1;
 }
 
 int deftape_set_aux_out_pair(deftape_engine_t *eng, int bus, int start_aux_idx) {
     if (!eng || !valid_aux(bus)) return -1;
     if (start_aux_idx < 0) start_aux_idx = -1;
-    else if (start_aux_idx > 32) start_aux_idx = 32;
+    else if (start_aux_idx > 33) start_aux_idx = 33;
     atomic_store_explicit(&eng->aux_out_pair[bus], start_aux_idx, memory_order_relaxed);
     return link_aux_bus_output(eng, bus);
 }
@@ -1944,6 +2014,16 @@ int deftape_get_active_sink_label(deftape_engine_t *eng, char *out_buf, int buf_
  * Offline Deterministic Test Hooks
  * -------------------------------------------------------------------------- */
 
+void deftape_test_process_block_aux(deftape_engine_t *eng,
+                                    const float * const *inputs,
+                                    float *out_l, float *out_r,
+                                    float *aux_l[DEFTAPE_MAX_AUX_BUSES],
+                                    float *aux_r[DEFTAPE_MAX_AUX_BUSES],
+                                    uint32_t nframes) {
+    if (!eng) return;
+    process_dsp_block(eng, inputs, out_l, out_r, aux_l, aux_r, nframes);
+}
+
 void deftape_test_process_block_ex(deftape_engine_t *eng,
                                    const float * const *inputs,
                                    float *out_l, float *out_r,
@@ -1951,8 +2031,8 @@ void deftape_test_process_block_ex(deftape_engine_t *eng,
                                    float *aux2_l, float *aux2_r,
                                    uint32_t nframes) {
     if (!eng) return;
-    float *al[DEFTAPE_MAX_AUX_BUSES] = { aux1_l, aux2_l };
-    float *ar[DEFTAPE_MAX_AUX_BUSES] = { aux1_r, aux2_r };
+    float *al[DEFTAPE_MAX_AUX_BUSES] = { aux1_l, aux2_l, NULL, NULL, NULL, NULL, NULL, NULL };
+    float *ar[DEFTAPE_MAX_AUX_BUSES] = { aux1_r, aux2_r, NULL, NULL, NULL, NULL, NULL, NULL };
     process_dsp_block(eng, inputs, out_l, out_r, al, ar, nframes);
 }
 

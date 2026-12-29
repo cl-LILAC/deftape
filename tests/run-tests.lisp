@@ -47,6 +47,22 @@
                     (s:set-track-pan reel 2 -0.4f0)
                     (s:set-track-aux-send reel 2 0 0.80f0)
                     (s:set-track-aux-send reel 2 1 0.35f0)
+                    (s:set-track-aux-send reel 2 2 0.65f0) ; Bus 2 = REVERB
+                    (assert-true (= (s:aux-bus-out-pair (s:session-aux-bus reel 2)) 6)
+                                 "Bus 2 (REVERB) should default to AUX6 (AF16Rig Outs 7-8)")
+                    (assert-true (= (s:aux-bus-out-pair (s:session-aux-bus reel 3)) -1)
+                                 "Bus 3 (AUX 4) should default to OFF (-1)")
+                    (s:rename-aux-bus reel 2 "BIGSKY")
+                    (s:toggle-aux-mono reel 3)
+                    (s:set-aux-out-pair reel 3 8) ; Mono Out 9
+                    (s:set-aux-return-track reel 2 6) ; Analog 07-08 = Reverb return guard
+                    (assert-true (s:track-return-guard-p reel 6 2)
+                                 "Track 6 should be feedback-guarded on Bus 2")
+                    (assert-true (s:track-return-guard-p reel 7 2)
+                                 "Stereo mate track 7 should also be feedback-guarded on Bus 2")
+                    (s:set-track-aux-send reel 6 2 0.90f0) ; blocked by guard!
+                    (assert-true (< (s:track-aux-send (svref (s:session-tracks reel) 6) 2) 0.001f0)
+                                 "Return guard must block self-send onto Bus 2")
                     (s:toggle-aux-pre reel 1)
                     (s:cycle-aux-out-pair reel 0) ; AUX2 (Out3-4) -> AUX4 (Out5-6)
                     (assert-true (= (s:session-aux1-out-pair reel) 4) "Aux 1 cycle should advance to AUX4")
@@ -116,7 +132,16 @@
                                  "Aux 1 out-pair roundtrip failed")
                     (assert-true (not (s:session-aux2-pre-p reloaded))
                                  "Aux 2 pre-fader roundtrip failed")
-                    (format t "[PASS] S-expression reel.lisp save & reload roundtrip (incl. Octatrack Aux sends)~%"))
+                    (assert-true (string= (s:aux-bus-name (s:session-aux-bus reloaded 2)) "BIGSKY")
+                                 "Renamed Bus 2 roundtrip failed")
+                    (assert-true (< (abs (- (s:track-aux-send (svref (s:session-tracks reloaded) 2) 2) 0.65f0)) 0.001f0)
+                                 "Track Bus 2 send roundtrip failed")
+                    (assert-true (and (s:aux-bus-mono-p (s:session-aux-bus reloaded 3))
+                                      (= (s:aux-bus-out-pair (s:session-aux-bus reloaded 3)) 8))
+                                 "Bus 3 mono out roundtrip failed")
+                    (assert-true (= (s:aux-bus-return-track (s:session-aux-bus reloaded 2)) 6)
+                                 "Bus 2 return-track guard roundtrip failed")
+                    (format t "[PASS] S-expression reel.lisp save & reload roundtrip (incl. 8 Aux buses + guards)~%"))
                (s:close-reel reloaded)))
 
            ;; 4b. Roto-Control SysEx v1.6 + Generic MIDI CC + 0 B idle gate
@@ -162,6 +187,7 @@
                (assert-true (tx-has-sysex-p #x0C #x08) "Expected SEND_TRACK_NAMES (0C 08)")
                (assert-true (tx-has-ascii-p "OCTA A/B") "Send names must include OCTA A/B")
                (assert-true (tx-has-ascii-p "OCTA C/D") "Send names must include OCTA C/D")
+               (assert-true (tx-has-ascii-p "REVERB") "Send names must include REVERB")
                (assert-true (tx-has-sysex-p #x0A #x07) "Expected TRACK_DETAILS (0A 07)")
                (assert-true (tx-has-sysex-p #x0A #x08) "Expected TRACK_DETAILS_END (0A 08)")
                (assert-true (tx-has-sysex-p #x0C #x04) "Expected DAW_SELECT_TRACK (0C 04)")
@@ -186,6 +212,14 @@
                (assert-true (< (abs (- (s:track-state-gain (svref (s:session-tracks reel) 0)) 0.50f0)) 0.01f0)
                             "14-bit Roto LEVEL knob should set track 0 gain ~0.50")
                (assert-true (tx-has-sysex-p #x0A #x18) "Expected SHOW_CONTROL_VALUE OLED update")
+
+               ;; Switch Roto to SEND 2 (REVERB): 0C 01 00(audio) 02(send) 02(arm) 02(send2)
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 2 2 2 #xF7))
+               (assert-true (string= (s:session-roto-status-text reel) "ROTO: REVERB")
+                            "Expected ROTO: REVERB status label, got ~a" (s:session-roto-status-text reel))
+               (mc:feed-midi-bytes ctrl reel (u8 #xBF 12 96 #xBF 44 0))
+               (assert-true (> (s:track-aux-send (svref (s:session-tracks reel) 0) 2) 0.70f0)
+                            "Roto SEND 2 knob should drive track 0 REVERB send")
 
                ;; Switch Roto to SEND 0 (OCTA A/B): 0C 01 00(audio) 02(send) 02(arm) 00(send0)
                (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 2 2 0 #xF7))

@@ -48,6 +48,8 @@
    #:engine-set-track-aux-send
    #:engine-set-aux-gain
    #:engine-set-aux-pre
+   #:engine-set-aux-mono
+   #:engine-set-aux-return-track
    #:engine-set-aux-out-pair
    #:engine-aux-peak-l
    #:engine-aux-peak-r
@@ -98,6 +100,28 @@
    #:track-state-pan
    #:track-state-aux1-send
    #:track-state-aux2-send
+   #:track-state-aux-sends
+   #:track-state-aux-send-texts
+   #:track-aux-send
+   #:track-aux-send-text
+   #:aux-bus-state
+   #:make-aux-bus-state
+   #:aux-bus-index
+   #:aux-bus-name
+   #:aux-bus-gain
+   #:aux-bus-pre-p
+   #:aux-bus-mono-p
+   #:aux-bus-out-pair
+   #:aux-bus-return-track
+   #:aux-bus-peak-l
+   #:aux-bus-peak-r
+   #:aux-bus-route-text
+   #:aux-bus-pill-text
+   #:aux-bus-target-text
+   #:aux-bus-return-text
+   #:aux-bus-gain-text
+   #:session-aux-buses
+   #:session-aux-bus
    #:track-state-peak
    #:track-state-peak-hold
    #:track-state-clipped-p
@@ -205,10 +229,18 @@
    #:set-track-trim
    #:set-track-pan
    #:set-track-aux-send
+   #:clear-track-aux-sends
    #:set-aux-gain
    #:toggle-aux-pre
+   #:toggle-aux-mono
+   #:rename-aux-bus
+   #:set-aux-out-pair
    #:cycle-aux-out-pair
+   #:set-aux-return-track
+   #:cycle-aux-return-track
+   #:track-return-guard-p
    #:aux-out-pair-label
+   #:aux-out-target-label
    #:toggle-track-armed
    #:toggle-track-monitor
    #:toggle-track-mute

@@ -98,6 +98,40 @@ static void test_offline_record_playback(void) {
     float post_a1 = 0.0f;
     for (uint32_t k = 0; k < blk; k++) if (fabsf(a1l[k]) > post_a1) post_a1 = fabsf(a1l[k]);
     assert(post_a1 < 0.001f);
+
+    /* Verify Bus 2 (REVERB stereo) + Bus 3 (MONO sum) + Return-Track Feedback Guard! */
+    float a3l[256], a3r[256], a4l[256], a4r[256];
+    float *all_l[DEFTAPE_MAX_AUX_BUSES] = { a1l, a2l, a3l, a4l, NULL, NULL, NULL, NULL };
+    float *all_r[DEFTAPE_MAX_AUX_BUSES] = { a1r, a2r, a3r, a4r, NULL, NULL, NULL, NULL };
+    deftape_set_track_aux_send(eng, 0, 2, 0.9f); /* stereo 0+1 -> Bus 2 (REVERB) */
+    deftape_set_aux_mono(eng, 3, 1);
+    deftape_set_track_aux_send(eng, 0, 3, 1.0f); /* stereo 0+1 -> Bus 3 (MONO sum) */
+    deftape_test_process_block_aux(eng, in_ptrs, ol, or_, all_l, all_r, blk);
+    float pk_rev_l = 0.0f, pk_rev_r = 0.0f, max_mono_diff = 0.0f, pk_mono = 0.0f;
+    for (uint32_t k = 0; k < blk; k++) {
+        if (fabsf(a3l[k]) > pk_rev_l) pk_rev_l = fabsf(a3l[k]);
+        if (fabsf(a3r[k]) > pk_rev_r) pk_rev_r = fabsf(a3r[k]);
+        if (fabsf(a4l[k]) > pk_mono) pk_mono = fabsf(a4l[k]);
+        float d = fabsf(a4l[k] - a4r[k]);
+        if (d > max_mono_diff) max_mono_diff = d;
+    }
+    assert(pk_rev_l > 0.35f && pk_rev_r > 0.25f); /* Stereo Reverb send works! */
+    assert(pk_mono > 0.15f && max_mono_diff < 0.0001f); /* Mono bus sums L+R cleanly! */
+
+    /* Feedback-loop guard: tagging track 0 as Bus 2's return blocks ch0+1 -> Bus 2! */
+    deftape_set_aux_return_track(eng, 2, 0);
+    deftape_test_process_block_aux(eng, in_ptrs, ol, or_, all_l, all_r, blk);
+    float pk_guarded = 0.0f;
+    for (uint32_t k = 0; k < blk; k++) {
+        if (fabsf(a3l[k]) > pk_guarded) pk_guarded = fabsf(a3l[k]);
+        if (fabsf(a3r[k]) > pk_guarded) pk_guarded = fabsf(a3r[k]);
+    }
+    assert(pk_guarded < 0.0001f);
+    deftape_set_aux_return_track(eng, 2, -1);
+    deftape_set_aux_mono(eng, 3, 0);
+    deftape_set_track_aux_send(eng, 0, 2, 0.0f);
+    deftape_set_track_aux_send(eng, 0, 3, 0.0f);
+
     /* Restore defaults for playback verification */
     deftape_set_aux_pre(eng, 0, 1);
     deftape_set_track_aux_send(eng, 0, 0, 0.0f);

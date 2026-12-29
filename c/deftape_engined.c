@@ -152,6 +152,12 @@ static void handle_command(deftape_engine_t *eng, deftape_shm_t *shm, int cfd, c
     } else if (sscanf(line, "AUX_PRE %d %d", &track, &ival) == 2) {
         deftape_set_aux_pre(eng, track, ival);
         send_line(cfd, "OK");
+    } else if (sscanf(line, "AUX_MONO %d %d", &track, &ival) == 2) {
+        deftape_set_aux_mono(eng, track, ival);
+        send_line(cfd, "OK");
+    } else if (sscanf(line, "AUX_RETURN %d %d", &track, &ival) == 2) {
+        deftape_set_aux_return_track(eng, track, ival);
+        send_line(cfd, "OK");
     } else if (sscanf(line, "AUX_ROUTE %d %d", &track, &ival) == 2) {
         deftape_set_aux_out_pair(eng, track, ival);
         send_line(cfd, "OK");
