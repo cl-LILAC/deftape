@@ -4,7 +4,12 @@
 (in-package #:deftape.engine)
 
 (defconstant +max-tracks+ 36)
-(defconstant +max-aux-buses+ 8)
+(defconstant +aux-bus-count+ 8)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  ;; Keep legacy +max-aux-buses+ exported without triggering SB-EXT:DEFCONSTANT-UNEQL
+  ;; when hot-loading 0.3.1+ over a live 0.2.x image where +max-aux-buses+ was 2.
+  (unless (boundp '+max-aux-buses+)
+    (defconstant +max-aux-buses+ 8)))
 (defconstant +sample-rate+ 48000)
 
 (defconstant +src-none+ 0)
@@ -410,14 +415,14 @@ For private (non-shared) engines or when :SHUTDOWN T is passed, stops the daemon
 (defun engine-aux-peak-l (eng bus)
   "Read atomic stereo left peak for Aux bus BUS (0..7) without allocating."
   (let ((sap (and eng (engine-client-shm-sap eng))))
-    (if (and sap (<= 0 bus (1- +max-aux-buses+)))
+    (if (and sap (<= 0 bus (1- +aux-bus-count+)))
         (sb-sys:sap-ref-single sap (+ 396 (* bus 4)))
         0.0f0)))
 
 (defun engine-aux-peak-r (eng bus)
   "Read atomic stereo right peak for Aux bus BUS (0..7) without allocating."
   (let ((sap (and eng (engine-client-shm-sap eng))))
-    (if (and sap (<= 0 bus (1- +max-aux-buses+)))
+    (if (and sap (<= 0 bus (1- +aux-bus-count+)))
         (sb-sys:sap-ref-single sap (+ 428 (* bus 4)))
         0.0f0)))
 

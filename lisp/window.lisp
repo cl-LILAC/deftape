@@ -89,15 +89,18 @@
   "Construct a HIT-BOX instance."
   (apply #'make-instance 'hit-box args))
 
-(defconstant +max-hits+ 1024)
+(defconstant +hit-pool-size+ 1024)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (unless (boundp '+max-hits+)
+    (defconstant +max-hits+ 1024)))
 
 (defclass portastudio-view (ui-node)
   ((reel :initarg :reel :accessor view-reel)
    (atlas :initarg :atlas :initform nil :accessor view-atlas)
    (deck3d :initarg :deck3d :initform nil :accessor view-deck3d)
-   (hits :initform (let ((v (make-array +max-hits+)))
-                     (dotimes (i +max-hits+ v) (setf (svref v i) (make-hit-box))))
-         :reader view-hits)
+   (hits :initform (let ((v (make-array +hit-pool-size+)))
+                     (dotimes (i +hit-pool-size+ v) (setf (svref v i) (make-hit-box))))
+         :accessor view-hits)
    (hit-count :initform 0 :accessor view-hit-count)
    ;; Dragging state (faders, knobs, sends, bus gain, waveform scrub)
    (drag-kind :initform nil :accessor view-drag-kind)
@@ -135,12 +138,19 @@
   (:default-initargs :title "DEFTAPE · Portastudio 3240"))
 
 (defun reset-hits (v)
+  (let ((hits (view-hits v)))
+    (when (< (length hits) +hit-pool-size+)
+      (let ((nv (make-array +hit-pool-size+)))
+        (dotimes (i +hit-pool-size+)
+          (setf (svref nv i) (if (< i (length hits)) (svref hits i) (make-hit-box))))
+        (setf (view-hits v) nv))))
   (setf (view-hit-count v) 0))
 
 (defun push-hit (v x y w h kind &optional (arg1 0) (arg2 0))
-  (let ((n (view-hit-count v)))
-    (when (< n +max-hits+)
-      (let ((hb (svref (view-hits v) n)))
+  (let ((n (view-hit-count v))
+        (hits (view-hits v)))
+    (when (< n (length hits))
+      (let ((hb (svref hits n)))
         (setf (hit-box-x hb) x
               (hit-box-y hb) y
               (hit-box-w hb) w
@@ -679,7 +689,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
              (sh (if compact-p 16 18))
              (sends-open (= idx (view-sends-idx v)))
              (any-hot nil))
-        (dotimes (b eng:+max-aux-buses+)
+        (dotimes (b eng:+aux-bus-count+)
           (when (> (s:track-aux-send tr b) 0.005f0)
             (setf any-hot t)))
         (canvas-fill-rect c sx ry sw sh (if sends-open #x143038FF #x10161EFF))
@@ -689,10 +699,10 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
         (if compact-p
             ;; Compact strip: 8 equal mini color bars across full width
             (let* ((bar-area (- sw 6))
-                   (step (max 3 (floor bar-area eng:+max-aux-buses+)))
+                   (step (max 3 (floor bar-area eng:+aux-bus-count+)))
                    (bw (max 2 (- step 1)))
                    (max-h (- sh 4)))
-              (dotimes (b eng:+max-aux-buses+)
+              (dotimes (b eng:+aux-bus-count+)
                 (let* ((sv (s:track-aux-send tr b))
                        (bx (+ sx 3 (* b step)))
                        (bh (round (* (min 1.0f0 sv) max-h)))
@@ -704,13 +714,13 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
             (let* ((lbl-w 28)
                    (bars-x (+ sx lbl-w 4))
                    (bars-w (max 24 (- sw lbl-w 7)))
-                   (step (max 3 (floor bars-w eng:+max-aux-buses+)))
+                   (step (max 3 (floor bars-w eng:+aux-bus-count+)))
                    (bw (max 2 (- step 2)))
                    (max-h (- sh 4)))
               (ui-txt c "SND" (+ sx 4) (+ ry 4)
                       (cond (sends-open +vfd-cyan+) (any-hot +slate-ink+) (t dim))
                       :role :ui-bold :px 9 :motif-p motif-p)
-              (dotimes (b eng:+max-aux-buses+)
+              (dotimes (b eng:+aux-bus-count+)
                 (let* ((sv (s:track-aux-send tr b))
                        (bx (+ bars-x (* b step)))
                        (bh (round (* (min 1.0f0 sv) max-h)))
@@ -1058,7 +1068,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
              (st-p (s:track-state-stereo-head-p tr))
              (pw 286)
              (row-h 25)
-             (ph (+ 58 (* eng:+max-aux-buses+ row-h)))
+             (ph (+ 58 (* eng:+aux-bus-count+ row-h)))
              (px (max (+ win-x 8) (min (+ win-x win-w (- pw) -8) (view-sends-x v))))
              (py (max (+ win-y 8) (min (+ win-y win-h (- ph) -8) (view-sends-y v))))
              (hi (if motif-p (bevel-ramp-hi chrome-ramp) +slate-hi+))
@@ -1085,7 +1095,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
         (incf ry 5)
 
         ;; 8 Send Bus Rows
-        (dotimes (b eng:+max-aux-buses+)
+        (dotimes (b eng:+aux-bus-count+)
           (let* ((ab (s:session-aux-bus reel b))
                  (bcol (svref +bus-colors+ b))
                  (active-out (>= (s:aux-bus-out-pair ab) 0))
@@ -1148,7 +1158,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                     (is-r (and (> i 0) (s:track-state-stereo-head-p (svref tracks (1- i))))))
                 (unless is-r
                   (let ((any-send nil))
-                    (dotimes (b eng:+max-aux-buses+)
+                    (dotimes (b eng:+aux-bus-count+)
                       (when (> (s:track-aux-send tr b) 0.005f0)
                         (setf any-send t)))
                     (when (or (s:track-state-patched-p tr)
@@ -1187,7 +1197,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
            (gap 4)
            (grid-x (+ ox 10))
            (grid-w (- ow 20))
-           (col-w (max 76 (floor (- grid-w label-w (* gap eng:+max-aux-buses+)) eng:+max-aux-buses+)))
+           (col-w (max 76 (floor (- grid-w label-w (* gap eng:+aux-bus-count+)) eng:+aux-bus-count+)))
            (ry (+ oy 8)))
       ;; Dimmed backdrop intercepts clicks outside the overlay
       (canvas-fill-rect c win-x win-y win-w win-h #x05080DC8)
@@ -1230,7 +1240,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
         (draw-clipped-text c "Drag: Send | R: 0%" (+ grid-x 8) (+ ry 87) (- label-w 14) +vfd-dim+ :role :ui :px 9 :motif-p motif-p)
 
         ;; 8 Bus Cards
-        (dotimes (b eng:+max-aux-buses+)
+        (dotimes (b eng:+aux-bus-count+)
           (let* ((ab (s:session-aux-bus reel b))
                  (cx (+ grid-x label-w gap (* b (+ col-w gap))))
                  (bcol (svref +bus-colors+ b))
@@ -1334,7 +1344,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                                  +slate-muted+ :role :ui :px 8 :motif-p motif-p))
 
             ;; 8 Matrix Send Cells (aligned directly under Bus Cards 0..7)
-            (dotimes (b eng:+max-aux-buses+)
+            (dotimes (b eng:+aux-bus-count+)
               (let* ((ab (s:session-aux-bus reel b))
                      (cx (+ grid-x label-w gap (* b (+ col-w gap))))
                      (bcol (svref +bus-colors+ b))
@@ -1953,7 +1963,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
 (defun deftape-package-version ()
   "Return the active DEFTAPE Tier 2 package SemVer string."
-  "0.3.0")
+  "0.3.1")
 
 (defun deftape-package-self-check ()
   "Headlessly verify DEFTAPE UI instantiation, PS1/PS2 3D deck rendering, sprite atlas,

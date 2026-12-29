@@ -5,6 +5,7 @@
   (:export
    #:+max-tracks+
    #:+max-aux-buses+
+   #:+aux-bus-count+
    #:+sample-rate+
    #:+src-none+
    #:+src-hw-analog+
