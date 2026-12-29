@@ -4,6 +4,7 @@
   (:use #:cl #:generix.protocol #:generix.ui #:generix.theme #:generix.canvas)
   (:local-nicknames (#:eng #:deftape.engine)
                     (#:s #:deftape.session)
+                    (#:mc #:deftape.midi)
                     (#:fnt #:deftape.fonts)
                     (#:spr #:deftape.sprites)
                     (#:d3 #:deftape.deck3d)
@@ -250,6 +251,24 @@
            (ly (+ ky size 1)))
       (ui-txt c label lx ly ink :role :ui-bold :px 10 :motif-p motif-p))
     (push-hit v (- kx 2) (- ky 2) (+ size 4) (+ size 15) hit-kind idx)))
+
+(defun paint-send-bar (v c x y w h val label fill-col ink kind idx &optional motif-p)
+  "Draw a compact horizontal studio Octatrack Aux Send bar (drag to adjust, right-click to zero)."
+  (let* ((clamped (max 0.0f0 (min 1.0f0 val)))
+         (active-p (> clamped 0.005f0))
+         (inner-w (max 0 (- w 4)))
+         (fill-w (round (* clamped inner-w))))
+    (canvas-fill-rect c x y w h #x0B1017FF)
+    (canvas-stroke-rect c x y w h 1 (if active-p fill-col #x293545FF))
+    (when (> fill-w 0)
+      (canvas-fill-rect c (+ x 2) (+ y 2) fill-w (max 1 (- h 4)) fill-col))
+    (let* ((px (if (< h 14) 8 9))
+           (tw (ui-txt-w c label :role :ui-bold :px px :motif-p motif-p))
+           (tx (+ x (max 3 (floor (- w tw) 2))))
+           (ty (+ y (max 1 (floor (- h (+ px 2)) 2))))
+           (tcol (if (and active-p (> clamped 0.45f0)) +black+ (if active-p +white+ ink))))
+      (draw-clipped-text c label tx ty (- w 4) tcol :role :ui-bold :px px :motif-p motif-p))
+    (push-hit v x y w h kind idx w)))
 
 (defun paint-led-meter (c x y w h level peak-hold)
   "Draw a studio-grade 18-segment recessed LED peak/RMS bargraph meter (0 B allocation)."
@@ -633,6 +652,20 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                         (if st-p "BAL" "PAN") :knob-pan idx motif-p)
             (incf ry (+ ksz 18))))
 
+      ;; Row 4b: Octatrack Aux Send Bars (A/B -> AF16Rig Outs 3-4, C/D -> Outs 5-6)
+      (if compact-p
+          (let ((bw (- w 10)))
+            (paint-send-bar v c (+ x 5) ry bw 12 (s:track-state-aux1-send tr) "A/B" +accent-cyan+ dim :send-aux1 idx motif-p)
+            (incf ry 14)
+            (paint-send-bar v c (+ x 5) ry bw 12 (s:track-state-aux2-send tr) "C/D" +accent-amber+ dim :send-aux2 idx motif-p)
+            (incf ry 15))
+          (let* ((bw (floor (- w 13) 2))
+                 (x1 (+ x 5))
+                 (x2 (+ x1 bw 3)))
+            (paint-send-bar v c x1 ry bw 16 (s:track-state-aux1-send tr) "A/B" +accent-cyan+ dim :send-aux1 idx motif-p)
+            (paint-send-bar v c x2 ry bw 16 (s:track-state-aux2-send tr) "C/D" +accent-amber+ dim :send-aux2 idx motif-p)
+            (incf ry 20)))
+
       ;; Row 5: Machined Tactile Switches (ARM / MON / M / S)
       (let* ((bw (floor (- w 13) 2))
              (bh 21)
@@ -731,7 +764,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
           (canvas-fill-rect c px (+ cy 7) (+ lw 10) 15 #x132229FF)
           (canvas-stroke-rect c px (+ cy 7) (+ lw 10) 15 1 #x23444EFF)
           (ui-txt c lbl (+ px 5) (+ cy 9) +accent-amber-hi+ :role :ui-bold :px 10))))
-    (let* ((fmt "48kHz · 32f")
+    (let* ((fmt "48kHz / 32f")
            (fw (ui-txt-w c fmt :role :ui :px 10)))
       (ui-txt c fmt (+ ix iw -9 (- fw)) (+ cy 29) +vfd-dim+ :role :ui :px 10))
     (push-hit v ix cy iw 48 :toggle-wave 0 0)
@@ -821,31 +854,54 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
       (let* ((rx (+ ix 64))
              (rw (- iw 64))
-             (bw (floor (- rw 4) 2)))
-        (paint-hw-btn v c rx cy bw 21 "DIM -18" (when (s:session-master-dim-p reel) +accent-amber+)
+             (bw (floor (- rw 4) 2))
+             (ctrl (s:session-midi-ctrl reel))
+             (roto-ok (and ctrl (mc:midi-controller-roto-connected-p ctrl)))
+             (roto-dev (and ctrl (mc:midi-controller-connected-p ctrl)))
+             (roto-pip (cond (roto-ok :green) (roto-dev :amber) (t :off)))
+             (a1-on (>= (s:session-aux1-out-pair reel) 0))
+             (a2-on (>= (s:session-aux2-out-pair reel) 0)))
+        (paint-hw-btn v c rx cy bw 20 "DIM -18" (when (s:session-master-dim-p reel) +accent-amber+)
                       ink hi lo btn-base :master-dim 0 0 :role :ui-bold :px 10 :motif-p motif-p)
-        (paint-hw-btn v c (+ rx bw 4) cy (- rw bw 4) 21 "MONO" (when (s:session-master-mono-p reel) +accent-blue+)
+        (paint-hw-btn v c (+ rx bw 4) cy (- rw bw 4) 20 "MONO" (when (s:session-master-mono-p reel) +accent-blue+)
                       ink hi lo btn-base :master-mono 0 0 :role :ui-bold :px 10 :motif-p motif-p)
 
-        (canvas-fill-machined-bevel c rx (+ cy 26) rw 22 +slate-well+ #x3B4758FF #x070A0EFF
+        ;; Main Output Sink Selector
+        (canvas-fill-machined-bevel c rx (+ cy 23) rw 20 +slate-well+ #x3B4758FF #x070A0EFF
                                     :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
         (canvas-blit-rgba c (spr:led-pip-sprite atlas :green) spr:+pip-size+ spr:+pip-size+
-                          (+ rx 5) (+ cy 33) 8 8 :linear-p t)
-        (draw-clipped-text c (s:session-sink-line reel) (+ rx 16) (+ cy 31) (- rw 24) +accent-green-hi+
+                          (+ rx 5) (+ cy 29) 8 8 :linear-p t)
+        (draw-clipped-text c (s:session-sink-line reel) (+ rx 16) (+ cy 27) (- rw 22) +accent-green-hi+
                            :role :ui :px 10 :motif-p motif-p)
-        (push-hit v rx (+ cy 26) rw 22 :cycle-sink)
+        (push-hit v rx (+ cy 23) rw 20 :cycle-sink)
 
-        (canvas-fill-machined-bevel c rx (+ cy 51) rw 34 +slate-vfd-well+ #x3B4758FF #x070A0EFF
+        ;; Octatrack Aux Send Bus Routing Pills (Left-click: output pair, Right-click: PRE/POST)
+        (paint-hw-btn v c rx (+ cy 46) bw 20 (s:session-aux1-route-text reel)
+                      nil (if a1-on +accent-cyan-hi+ dim) hi lo #x121C24FF :cycle-aux-out 0 0
+                      :role :ui-bold :px 9 :led-color (if a1-on :cyan :off) :motif-p motif-p)
+        (paint-hw-btn v c (+ rx bw 4) (+ cy 46) (- rw bw 4) 20 (s:session-aux2-route-text reel)
+                      nil (if a2-on +accent-amber-hi+ dim) hi lo #x1E1A12FF :cycle-aux-out 1 0
+                      :role :ui-bold :px 9 :led-color (if a2-on :amber :off) :motif-p motif-p)
+
+        ;; Engine Status + Sample Rate / Xrun VFD
+        (canvas-fill-machined-bevel c rx (+ cy 69) rw 31 +slate-vfd-well+ #x3B4758FF #x070A0EFF
                                     :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
-        (draw-clipped-text c (s:session-status-line reel) (+ rx 7) (+ cy 55) (- rw 14) +slate-ink+
-                           :role :ui :px 10 :motif-p motif-p)
-        (draw-clipped-text c (s:session-rate-text reel) (+ rx 7) (+ cy 70) (- rw 14) +vfd-cyan+
-                           :role :ui-bold :px 10 :motif-p motif-p)
+        (draw-clipped-text c (s:session-status-line reel) (+ rx 7) (+ cy 72) (- rw 14) +slate-ink+
+                           :role :ui :px 9 :motif-p motif-p)
+        (draw-clipped-text c (s:session-rate-text reel) (+ rx 7) (+ cy 86) (- rw 14) +vfd-cyan+
+                           :role :ui-bold :px 9 :motif-p motif-p)
 
-        (paint-hw-btn v c rx (+ cy 89) bw 21 "RESCAN RIG" nil ink hi lo btn-base :rescan 0 0
-                      :role :ui-bold :px 10 :motif-p motif-p)
-        (paint-hw-btn v c (+ rx bw 4) (+ cy 89) (- rw bw 4) 21 "RESTART ENG" nil ink hi lo btn-base :restart-eng 0 0
-                      :role :ui-bold :px 10 :motif-p motif-p)))))
+        ;; Roto-Control / MIDI Hardware Status Pill (click to reconnect / resync)
+        (paint-hw-btn v c rx (+ cy 103) rw 20 (s:session-roto-status-text reel)
+                      nil (cond (roto-ok +accent-green-hi+) (roto-dev +accent-amber-hi+) (t dim))
+                      hi lo #x121922FF :reconnect-roto 0 0
+                      :role :ui-bold :px 9 :led-color roto-pip :motif-p motif-p)
+
+        ;; Rig Rescan & Daemon Restart
+        (paint-hw-btn v c rx (+ cy 126) bw 20 "RESCAN RIG" nil ink hi lo btn-base :rescan 0 0
+                      :role :ui-bold :px 9 :motif-p motif-p)
+        (paint-hw-btn v c (+ rx bw 4) (+ cy 126) (- rw bw 4) 20 "RESTART ENG" nil ink hi lo btn-base :restart-eng 0 0
+                      :role :ui-bold :px 9 :motif-p motif-p)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Floating PipeWire Source Patch Popover (Drawn Last, Highest Hit Priority)
@@ -1041,7 +1097,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                                  (show-toast
                                   (s:session-toast-text reel))
                                  (t
-                                  "Space: Play/Stop  ·  R: Rec  ·  0: RTZ  ·  Left/Right: -/+5s  ·  W: Waveform  ·  Click Track Name: Rename  ·  Click Source: Patch"))
+                                  "Space: Play/Stop | R: Rec | 0: RTZ | W: Wave | A/B & C/D: Octa Sends | R-Click Aux: Pre/Post"))
                                (+ x 10) (+ fy 5) (- w 20)
                                (if (or show-toast (>= (view-rename-idx v) 0)) +vfd-cyan+ +slate-dim+)
                                :role :ui :px 10 :motif-p motif-p))
@@ -1091,7 +1147,15 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
          (s:set-track-trim reel idx val)))
       (:knob-pan
        (let ((val (+ (view-drag-val0 v) (/ (- (view-drag-y0 v) ly) 50.0f0))))
-         (s:set-track-pan reel idx val))))))
+         (s:set-track-pan reel idx val)))
+      (:send-aux1
+       (let ((pct (/ (float (- lx (view-drag-x0 v)) 1.0f0)
+                     (float (max 1 (view-drag-w v)) 1.0f0))))
+         (s:set-track-aux-send reel idx 0 pct)))
+      (:send-aux2
+       (let ((pct (/ (float (- lx (view-drag-x0 v)) 1.0f0)
+                     (float (max 1 (view-drag-w v)) 1.0f0))))
+         (s:set-track-aux-send reel idx 1 pct))))))
 
 (defmethod ui-handle-pointer ((v portastudio-view) phase x y button mods)
   (declare (ignore mods))
@@ -1118,16 +1182,22 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                      (a1 (hit-box-arg1 hb))
                      (a2 (hit-box-arg2 hb)))
                  (cond
-                   ;; Right-click on fader/knob resets to unity/center
-                   ((and (= button +right-button+) (member k '(:fader :master-fader :knob-trim :knob-pan)))
+                   ;; Right-click on fader/knob/send resets; right-click on Aux route toggles PRE/POST
+                   ((and (= button +right-button+)
+                         (member k '(:fader :master-fader :knob-trim :knob-pan :send-aux1 :send-aux2 :cycle-aux-out)))
                     (case k
                       (:fader (s:set-track-gain reel a1 0.75f0))
                       (:master-fader (s:set-master-gain reel 0.75f0))
                       (:knob-trim (s:set-track-trim reel a1 0.50f0))
-                      (:knob-pan (s:set-track-pan reel a1 0.0f0)))
+                      (:knob-pan (s:set-track-pan reel a1 0.0f0))
+                      (:send-aux1 (s:set-track-aux-send reel a1 0 0.0f0))
+                      (:send-aux2 (s:set-track-aux-send reel a1 1 0.0f0))
+                      (:cycle-aux-out (s:toggle-aux-pre reel a1)))
                     (ui-invalidate v)
                     (return-from ui-handle-pointer t))
                    ((= button +left-button+)
+                    (when (member k '(:fader :knob-trim :knob-pan :send-aux1 :send-aux2 :arm :mon :mute :solo :rename-track :open-patch :stereo-link))
+                      (setf (s:session-selected-track reel) a1))
                     (case k
                       (:popover-noop nil)
                       (:wave-scrub
@@ -1135,6 +1205,14 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                              (view-drag-x0 v) (hit-box-x hb)
                              (view-drag-w v) (hit-box-w hb))
                        (scrub-waveform-at v lx)
+                       (ui-invalidate v)
+                       (return-from ui-handle-pointer (values t v)))
+                      ((:send-aux1 :send-aux2)
+                       (setf (view-drag-kind v) k
+                             (view-drag-idx v) a1
+                             (view-drag-x0 v) (hit-box-x hb)
+                             (view-drag-w v) (hit-box-w hb))
+                       (update-drag v lx ly)
                        (ui-invalidate v)
                        (return-from ui-handle-pointer (values t v)))
                       ((:fader :master-fader)
@@ -1211,6 +1289,14 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                       (:master-dim (s:toggle-master-dim reel))
                       (:master-mono (s:toggle-master-mono reel))
                       (:cycle-sink (s:cycle-output-sink reel))
+                      (:cycle-aux-out (s:cycle-aux-out-pair reel a1))
+                      (:reconnect-roto
+                       (let ((ctrl (mc:reconnect-midi-controller reel)))
+                         (s::set-toast reel (if (mc:midi-controller-connected-p ctrl)
+                                                (format nil "MIDI connected: ~a (~a)"
+                                                        (mc:midi-controller-device-path ctrl)
+                                                        (mc:midi-controller-status-text ctrl))
+                                                "No Roto-Control / RawMIDI controller found"))))
                       (:rescan (s:rescan-rig reel))
                       (:restart-eng (s:restart-engine reel)))
                     (ui-invalidate v)))))))
@@ -1303,18 +1389,24 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 (define-application deftape (:title "DEFTAPE · Portastudio 3240" :default-activity :dev)
   "Tape-first Common Lisp multitrack Portastudio workstation."
   (let* ((reel (s:open-reel :pipewire t))
+         (ctrl (mc:open-midi-controller :auto-discover t))
          (v (make-instance 'portastudio-view
                            :reel reel
                            :atlas (spr:ensure-sprite-atlas)
                            :deck3d (d3:make-deck3d 264 82)))
          (app (make-instance 'deftape-app :view v)))
-    (setf (view-cell-w v) (max 6 (measure-text "M" :font :mono-small)))
+    (setf (s:session-midi-ctrl reel) ctrl
+          (s:session-roto-status-text reel) (mc:midi-controller-status-text ctrl)
+          (view-cell-w v) (max 6 (measure-text "M" :font :mono-small)))
     (ui-attach (ui-app-root app) v)
     app))
 
 (defmethod win:app-window-closing :before ((app deftape-app) w)
   (declare (ignore w))
-  (s:close-reel (view-reel (app-view app))))
+  (let ((reel (view-reel (app-view app))))
+    (mc:close-midi-controller (s:session-midi-ctrl reel))
+    (setf (s:session-midi-ctrl reel) nil)
+    (s:close-reel reel)))
 
 (defun deftape-window (session)
   "Return the open DEFTAPE native window in SESSION, if any."
@@ -1339,11 +1431,15 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
       (and v (s:session-moving-p (view-reel v))))))
 
 (defun poll (session)
-  "Session poller: pull atomic telemetry from C engine and repaint only on change."
+  "Session poller: pull atomic telemetry from C engine and MIDI/Roto-Control, repaint only on change."
   (ignore-errors
     (let ((v (live-view session)))
-      (when (and v (s:poll-telemetry (view-reel v)))
-        (ui-invalidate v)))))
+      (when v
+        (let* ((reel (view-reel v))
+               (c1 (s:poll-telemetry reel))
+               (c2 (mc:poll-midi-controller (s:session-midi-ctrl reel) reel)))
+          (when (or c1 c2)
+            (ui-invalidate v)))))))
 
 (define-command open-deftape ((object presentation-object)) ()
   "Open the DEFTAPE Portastudio 3240 workstation."
@@ -1373,7 +1469,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
 (defun deftape-package-version ()
   "Return the active DEFTAPE Tier 2 package SemVer string."
-  "0.1.1")
+  "0.2.0")
 
 (defun deftape-package-self-check ()
   "Headlessly verify DEFTAPE UI instantiation, PS1/PS2 3D deck rendering, sprite atlas,

@@ -1,12 +1,13 @@
 (asdf:defsystem "generix-pkg-deftape"
   :description "DEFTAPE Portastudio 3240 — Tape-first 36-channel multitrack workstation with PS1/PS2 3D tape bay and dynamic PipeWire engine"
-  :version "0.1.1"
+  :version "0.2.0"
   :depends-on ("sb-bsd-sockets" "sb-posix" "generix/base")
   :serial t
   :components
   ((:file "lisp/packages")
    (:file "lisp/engine-client")
    (:file "lisp/session")
+   (:file "lisp/midi-control")
    (:file "lisp/fonts")
    (:file "lisp/sprites")
    (:file "lisp/deck3d")

@@ -74,6 +74,36 @@ static void test_offline_record_playback(void) {
     assert(mon_r > 0.3f);
     deftape_set_track_monitor(eng, 0, 0);
 
+    /* Verify Aux 1 (Octa A/B) & Aux 2 (Octa C/D) stereo routing:
+     * Pre-fader sends live AF16Rig inputs even when MON=0 and main gain=0! */
+    deftape_set_track_gain(eng, 0, 0.0f);
+    deftape_set_track_aux_send(eng, 0, 0, 1.0f); /* stereo 0+1 -> Aux 1 (Octa A/B) */
+    deftape_set_track_aux_send(eng, 2, 1, 0.8f); /* mono ch2 -> Aux 2 (Octa C/D) */
+    float a1l[256], a1r[256], a2l[256], a2r[256];
+    deftape_test_process_block_ex(eng, in_ptrs, ol, or_, a1l, a1r, a2l, a2r, blk);
+    float pk_a1l = 0.0f, pk_a1r = 0.0f, pk_a2l = 0.0f, pk_a2r = 0.0f, pk_main = 0.0f;
+    for (uint32_t k = 0; k < blk; k++) {
+        if (fabsf(a1l[k]) > pk_a1l) pk_a1l = fabsf(a1l[k]);
+        if (fabsf(a1r[k]) > pk_a1r) pk_a1r = fabsf(a1r[k]);
+        if (fabsf(a2l[k]) > pk_a2l) pk_a2l = fabsf(a2l[k]);
+        if (fabsf(a2r[k]) > pk_a2r) pk_a2r = fabsf(a2r[k]);
+        if (fabsf(ol[k]) > pk_main) pk_main = fabsf(ol[k]);
+    }
+    assert(pk_main < 0.001f); /* MON=0 keeps main silent */
+    assert(pk_a1l > 0.40f && pk_a1r > 0.30f); /* Stereo L/R preserved on Octa A/B! */
+    assert(pk_a2l > 0.12f && pk_a2r > 0.12f); /* Mono ch2 panned center onto Octa C/D! */
+    /* Post-fader mode respects main fader=0 -> silent on Aux 1 */
+    deftape_set_aux_pre(eng, 0, 0);
+    deftape_test_process_block_ex(eng, in_ptrs, ol, or_, a1l, a1r, a2l, a2r, blk);
+    float post_a1 = 0.0f;
+    for (uint32_t k = 0; k < blk; k++) if (fabsf(a1l[k]) > post_a1) post_a1 = fabsf(a1l[k]);
+    assert(post_a1 < 0.001f);
+    /* Restore defaults for playback verification */
+    deftape_set_aux_pre(eng, 0, 1);
+    deftape_set_track_aux_send(eng, 0, 0, 0.0f);
+    deftape_set_track_aux_send(eng, 2, 1, 0.0f);
+    deftape_set_track_gain(eng, 0, 1.0f);
+
     /* Pressing PLAY at EOF should auto-rewind to 0 and play back recorded audio! */
     deftape_play(eng);
     deftape_test_flush_disk(eng);

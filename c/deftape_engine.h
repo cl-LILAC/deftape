@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 #define DEFTAPE_MAX_TRACKS      36
+#define DEFTAPE_MAX_AUX_BUSES   2
 #define DEFTAPE_SAMPLE_RATE     48000
 #define DEFTAPE_MAX_PW_SOURCES  128
 #define DEFTAPE_MAX_PW_SINKS    32
@@ -58,6 +59,15 @@ void deftape_set_track_monitor(deftape_engine_t *eng, int track, int mon);
 void deftape_set_track_mute(deftape_engine_t *eng, int track, int mute);
 void deftape_set_track_solo(deftape_engine_t *eng, int track, int solo);
 void deftape_set_track_stereo_head(deftape_engine_t *eng, int track, int stereo_head);
+void deftape_set_track_aux_send(deftape_engine_t *eng, int track, int bus, float level);
+
+/* Aux Send Buses (0 = OCTA A/B -> AF16Rig Out 3-4, 1 = OCTA C/D -> AF16Rig Out 5-6) */
+void deftape_set_aux_gain(deftape_engine_t *eng, int bus, float gain);
+void deftape_set_aux_pre(deftape_engine_t *eng, int bus, int pre_fader);
+int deftape_set_aux_out_pair(deftape_engine_t *eng, int bus, int start_aux_idx);
+int deftape_get_aux_out_pair(deftape_engine_t *eng, int bus);
+float deftape_get_aux_peak_l(deftape_engine_t *eng, int bus);
+float deftape_get_aux_peak_r(deftape_engine_t *eng, int bus);
 
 /* Master Parameters */
 void deftape_set_master_gain(deftape_engine_t *eng, float gain);
@@ -101,6 +111,12 @@ void deftape_test_process_block(deftape_engine_t *eng,
                                 const float * const *inputs,
                                 float *out_l, float *out_r,
                                 uint32_t nframes);
+void deftape_test_process_block_ex(deftape_engine_t *eng,
+                                   const float * const *inputs,
+                                   float *out_l, float *out_r,
+                                   float *aux1_l, float *aux1_r,
+                                   float *aux2_l, float *aux2_r,
+                                   uint32_t nframes);
 void deftape_test_flush_disk(deftape_engine_t *eng);
 
 #ifdef __cplusplus

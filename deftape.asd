@@ -1,6 +1,6 @@
 (asdf:defsystem "deftape"
   :description "DEFTAPE — Tape-first Common Lisp multitrack Portastudio workstation for Generix"
-  :version "0.1.1"
+  :version "0.2.0"
   :depends-on ("deftape/core"))
 
 (asdf:defsystem "deftape/core"
@@ -10,7 +10,8 @@
   :components
   ((:file "lisp/packages")
    (:file "lisp/engine-client")
-   (:file "lisp/session")))
+   (:file "lisp/session")
+   (:file "lisp/midi-control")))
 
 (asdf:defsystem "deftape/generix"
   :description "Portastudio 3240 desktop workstation UI for Generix"

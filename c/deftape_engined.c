@@ -61,6 +61,10 @@ static void publish_shm(deftape_engine_t *eng, deftape_shm_t *shm) {
         shm->track_rms[i]     = deftape_get_track_rms(eng, i);
         shm->track_clipped[i] = (uint8_t)(deftape_get_track_clipped(eng, i) ? 1 : 0);
     }
+    for (int b = 0; b < DEFTAPE_MAX_AUX_BUSES; b++) {
+        shm->aux_peak_l[b] = deftape_get_aux_peak_l(eng, b);
+        shm->aux_peak_r[b] = deftape_get_aux_peak_r(eng, b);
+    }
     __sync_synchronize();
 }
 
@@ -138,6 +142,18 @@ static void handle_command(deftape_engine_t *eng, deftape_shm_t *shm, int cfd, c
         send_line(cfd, "OK");
     } else if (sscanf(line, "STEREO %d %d", &track, &ival) == 2) {
         deftape_set_track_stereo_head(eng, track, ival);
+        send_line(cfd, "OK");
+    } else if (sscanf(line, "AUX_SEND %d %d %f", &track, &ival, &fval) == 3) {
+        deftape_set_track_aux_send(eng, track, ival, fval);
+        send_line(cfd, "OK");
+    } else if (sscanf(line, "AUX_GAIN %d %f", &track, &fval) == 2) {
+        deftape_set_aux_gain(eng, track, fval);
+        send_line(cfd, "OK");
+    } else if (sscanf(line, "AUX_PRE %d %d", &track, &ival) == 2) {
+        deftape_set_aux_pre(eng, track, ival);
+        send_line(cfd, "OK");
+    } else if (sscanf(line, "AUX_ROUTE %d %d", &track, &ival) == 2) {
+        deftape_set_aux_out_pair(eng, track, ival);
         send_line(cfd, "OK");
     } else if (sscanf(line, "MASTER_GAIN %f", &fval) == 1) {
         deftape_set_master_gain(eng, fval);

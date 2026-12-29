@@ -4,6 +4,7 @@
   (:use #:cl)
   (:export
    #:+max-tracks+
+   #:+max-aux-buses+
    #:+sample-rate+
    #:+src-none+
    #:+src-hw-analog+
@@ -44,6 +45,12 @@
    #:engine-set-track-mute
    #:engine-set-track-solo
    #:engine-set-track-stereo-head
+   #:engine-set-track-aux-send
+   #:engine-set-aux-gain
+   #:engine-set-aux-pre
+   #:engine-set-aux-out-pair
+   #:engine-aux-peak-l
+   #:engine-aux-peak-r
    #:engine-set-master-gain
    #:engine-set-master-dim
    #:engine-set-master-mono
@@ -89,6 +96,8 @@
    #:track-state-gain
    #:track-state-trim
    #:track-state-pan
+   #:track-state-aux1-send
+   #:track-state-aux2-send
    #:track-state-peak
    #:track-state-peak-hold
    #:track-state-clipped-p
@@ -124,6 +133,23 @@
    #:session-master-mono-p
    #:session-master-peak-l
    #:session-master-peak-r
+   #:session-aux1-name
+   #:session-aux2-name
+   #:session-aux1-gain
+   #:session-aux2-gain
+   #:session-aux1-pre-p
+   #:session-aux2-pre-p
+   #:session-aux1-out-pair
+   #:session-aux2-out-pair
+   #:session-aux1-peak-l
+   #:session-aux1-peak-r
+   #:session-aux2-peak-l
+   #:session-aux2-peak-r
+   #:session-aux1-route-text
+   #:session-aux2-route-text
+   #:session-selected-track
+   #:session-midi-ctrl
+   #:session-roto-status-text
    #:session-memo-1
    #:session-memo-2
    #:session-reel-angle
@@ -178,6 +204,11 @@
    #:set-track-gain
    #:set-track-trim
    #:set-track-pan
+   #:set-track-aux-send
+   #:set-aux-gain
+   #:toggle-aux-pre
+   #:cycle-aux-out-pair
+   #:aux-out-pair-label
    #:toggle-track-armed
    #:toggle-track-monitor
    #:toggle-track-mute
@@ -204,3 +235,31 @@
    #:frames-to-vfd-into
    #:session-moving-p
    #:make-headless-reel))
+
+(defpackage #:deftape.midi
+  (:use #:cl)
+  (:local-nicknames (#:eng #:deftape.engine)
+                    (#:s #:deftape.session))
+  (:export
+   #:midi-controller
+   #:make-midi-controller
+   #:midi-controller-connected-p
+   #:midi-controller-roto-connected-p
+   #:midi-controller-device-path
+   #:midi-controller-status-text
+   #:midi-controller-mode-label
+   #:midi-controller-bank-first-track
+   #:midi-controller-knob-mode
+   #:midi-controller-switch-mode
+   #:midi-controller-send-index
+   #:midi-controller-all-tracks-mode
+   #:midi-controller-focus-mode-p
+   #:midi-controller-cc-map
+   #:discover-roto-control-path
+   #:open-midi-controller
+   #:close-midi-controller
+   #:reconnect-midi-controller
+   #:poll-midi-controller
+   #:sync-midi-controller
+   #:feed-midi-bytes
+   #:default-generic-cc-map))

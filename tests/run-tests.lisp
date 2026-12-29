@@ -7,7 +7,8 @@
 (defpackage #:deftape.tests
   (:use #:cl)
   (:local-nicknames (#:eng #:deftape.engine)
-                    (#:s #:deftape.session)))
+                    (#:s #:deftape.session)
+                    (#:mc #:deftape.midi)))
 
 (in-package #:deftape.tests)
 
@@ -30,13 +31,32 @@
                     (assert-true (plusp (s:visible-strip-count reel))
                                  "Active layer must have visible strips")
 
-                    ;; 2. Track controls, stereo-link toggle, new take, memos
+                    ;; 2. Track controls, Aux sends (Octatrack A/B & C/D), stereo-link toggle, new take, memos
+                    (assert-true (= (s:session-aux1-out-pair reel) 2)
+                                 "Aux 1 (OCTA A/B) should default to AUX2 (AF16Rig Outs 3-4)")
+                    (assert-true (= (s:session-aux2-out-pair reel) 4)
+                                 "Aux 2 (OCTA C/D) should default to AUX4 (AF16Rig Outs 5-6)")
+                    (assert-true (and (s:session-aux1-pre-p reel) (s:session-aux2-pre-p reel))
+                                 "Aux 1 & 2 should default to Pre-fader")
+                    (assert-true (string= (s:session-aux1-route-text reel) "A/B 3-4 PRE")
+                                 "Aux 1 route text mismatch: ~a" (s:session-aux1-route-text reel))
+                    (assert-true (string= (s:session-aux2-route-text reel) "C/D 5-6 PRE")
+                                 "Aux 2 route text mismatch: ~a" (s:session-aux2-route-text reel))
+
                     (s:set-track-gain reel 2 0.50f0)
                     (s:set-track-pan reel 2 -0.4f0)
+                    (s:set-track-aux-send reel 2 0 0.80f0)
+                    (s:set-track-aux-send reel 2 1 0.35f0)
+                    (s:toggle-aux-pre reel 1)
+                    (s:cycle-aux-out-pair reel 0) ; AUX2 (Out3-4) -> AUX4 (Out5-6)
+                    (assert-true (= (s:session-aux1-out-pair reel) 4) "Aux 1 cycle should advance to AUX4")
+                    (assert-true (not (s:session-aux2-pre-p reel)) "Aux 2 toggle should switch to POST")
                     (s:toggle-track-armed reel 4)
                     (s:toggle-stereo-link reel 2)
                     (assert-true (s:track-state-stereo-head-p (svref (s:session-tracks reel) 2))
                                  "Track 2 should now be stereo-linked")
+                    (assert-true (< (abs (- (s:track-state-aux1-send (svref (s:session-tracks reel) 3)) 0.80f0)) 0.001f0)
+                                 "Stereo-linked mate should mirror aux1-send")
                     (let ((tk2 (s:create-new-take reel)))
                       (assert-true (= (s:take-entry-id tk2) 2) "Take 2 should be id 2")
                       (s:toggle-star-take reel)
@@ -88,8 +108,133 @@
                                  "Stereo-link roundtrip failed")
                     (assert-true (< (abs (- (s:track-state-gain (svref (s:session-tracks reloaded) 2)) 0.50f0)) 0.001f0)
                                  "Track gain roundtrip failed")
-                    (format t "[PASS] S-expression reel.lisp save & reload roundtrip~%"))
+                    (assert-true (< (abs (- (s:track-state-aux1-send (svref (s:session-tracks reloaded) 2)) 0.80f0)) 0.001f0)
+                                 "Track aux1-send roundtrip failed")
+                    (assert-true (< (abs (- (s:track-state-aux2-send (svref (s:session-tracks reloaded) 2)) 0.35f0)) 0.001f0)
+                                 "Track aux2-send roundtrip failed")
+                    (assert-true (= (s:session-aux1-out-pair reloaded) 4)
+                                 "Aux 1 out-pair roundtrip failed")
+                    (assert-true (not (s:session-aux2-pre-p reloaded))
+                                 "Aux 2 pre-fader roundtrip failed")
+                    (format t "[PASS] S-expression reel.lisp save & reload roundtrip (incl. Octatrack Aux sends)~%"))
                (s:close-reel reloaded)))
+
+           ;; 4b. Roto-Control SysEx v1.6 + Generic MIDI CC + 0 B idle gate
+           (let* ((reel (s:make-headless-reel "roto-test"))
+                  (tx-log '())
+                  (ctrl (mc:open-midi-controller
+                         :auto-discover nil
+                         :tx-hook (lambda (bytes) (push bytes tx-log)))))
+             (labels ((u8 (&rest xs)
+                        (make-array (length xs) :element-type '(unsigned-byte 8) :initial-contents xs))
+                      (tx-has-sysex-p (grp cmd)
+                        (some (lambda (pkt)
+                                (and (>= (length pkt) 8)
+                                     (= (aref pkt 0) #xF0)
+                                     (= (aref pkt 1) #x00)
+                                     (= (aref pkt 2) #x22)
+                                     (= (aref pkt 3) #x03)
+                                     (= (aref pkt 4) #x02)
+                                     (= (aref pkt 5) grp)
+                                     (= (aref pkt 6) cmd)))
+                              tx-log))
+                      (tx-has-ascii-p (needle)
+                        (some (lambda (pkt)
+                                (let ((s (coerce (loop for b across pkt
+                                                       collect (if (<= 32 b 126) (code-char b) #\Space))
+                                                 'string)))
+                                  (search needle s)))
+                              tx-log)))
+               ;; DAW_STARTED emitted immediately on open
+               (assert-true (tx-has-sysex-p #x0A #x01) "Expected DAW_STARTED (0A 01) on open")
+               (setf tx-log '())
+
+               ;; Feed PING_DAW -> expect DAW_PING_RESP (0A 03 01)
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x02 #xF7))
+               (assert-true (tx-has-sysex-p #x0A #x03) "Expected DAW_PING_RESP (0A 03) after PING_DAW")
+               (setf tx-log '())
+
+               ;; Feed ROTO_DAW_CONNECTED -> expect VU points, NUM_SENDS, OCTA A/B + C/D names, TRACK_DETAILS, END
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x0C #xF7))
+               (assert-true (mc:midi-controller-roto-connected-p ctrl) "Roto must report connected")
+               (assert-true (tx-has-sysex-p #x0C #x0B) "Expected SET_MIX_VU_METER_POINTS (0C 0B)")
+               (assert-true (tx-has-sysex-p #x0C #x03) "Expected NUM_SENDS (0C 03)")
+               (assert-true (tx-has-sysex-p #x0C #x08) "Expected SEND_TRACK_NAMES (0C 08)")
+               (assert-true (tx-has-ascii-p "OCTA A/B") "Send names must include OCTA A/B")
+               (assert-true (tx-has-ascii-p "OCTA C/D") "Send names must include OCTA C/D")
+               (assert-true (tx-has-sysex-p #x0A #x07) "Expected TRACK_DETAILS (0A 07)")
+               (assert-true (tx-has-sysex-p #x0A #x08) "Expected TRACK_DETAILS_END (0A 08)")
+               (assert-true (tx-has-sysex-p #x0A #x0B) "Expected TRANSPORT_STATUS (0A 0B)")
+
+               ;; Switch layer to :b1 so slot 0 = track 0
+               (setf (s:session-layer reel) :b1)
+               (s:refresh-cached-counts reel)
+               (mc:sync-midi-controller ctrl reel :force t)
+               (setf tx-log '())
+
+               ;; 14-bit motorized knob in LEVEL mode (CC 12 MSB=64, CC 44 LSB=0 -> 8192/16383 = ~0.50)
+               (mc:feed-midi-bytes ctrl reel (u8 #xBF 12 64 #xBF 44 0))
+               (assert-true (< (abs (- (s:track-state-gain (svref (s:session-tracks reel) 0)) 0.50f0)) 0.01f0)
+                            "14-bit Roto LEVEL knob should set track 0 gain ~0.50")
+               (assert-true (tx-has-sysex-p #x0A #x18) "Expected SHOW_CONTROL_VALUE OLED update")
+
+               ;; Switch Roto to SEND 0 (OCTA A/B): 0C 01 00(audio) 02(send) 02(arm) 00(send0)
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 2 2 0 #xF7))
+               (assert-true (string= (s:session-roto-status-text reel) "ROTO: OCTA A/B")
+                            "Expected ROTO: OCTA A/B status label")
+               ;; Turn knob 1 (slot 0) to max (127, 127) -> aux1-send = 1.0
+               (mc:feed-midi-bytes ctrl reel (u8 #xBF 12 127 #xBF 44 127))
+               (assert-true (> (s:track-state-aux1-send (svref (s:session-tracks reel) 0)) 0.99f0)
+                            "Roto SEND 0 knob should drive track 0 OCTA A/B send")
+               ;; Press + release RGB button 0 in ARM mode -> toggles arm & re-asserts LED on release
+               (setf tx-log '())
+               (let ((was-armed (s:track-state-armed-p (svref (s:session-tracks reel) 0))))
+                 (mc:feed-midi-bytes ctrl reel (u8 #xBF 20 127 #xBF 20 0))
+                 (assert-true (not (eq was-armed (s:track-state-armed-p (svref (s:session-tracks reel) 0))))
+                              "Roto ARM switch should toggle track 0 armed state")
+                 (assert-true (>= (length tx-log) 2)
+                              "Roto button release must re-assert LED state"))
+
+               ;; Capacitive touch echo suppression: hold knob 0 (CC 52 = 127), change gain in GUI, sync must NOT fight hand
+               (mc:feed-midi-bytes ctrl reel (u8 #xBF 52 127))
+               (setf tx-log '())
+               (s:set-track-aux-send reel 0 0 0.25f0)
+               (mc:sync-midi-controller ctrl reel)
+               (assert-true (not (some (lambda (pkt) (and (= (length pkt) 6) (= (aref pkt 0) #xBF) (= (aref pkt 1) 12)))
+                                       tx-log))
+                            "Touched Roto knob must suppress motorized echo back to hardware")
+               ;; Release touch -> sync now updates motor
+               (mc:feed-midi-bytes ctrl reel (u8 #xBF 52 0))
+               (setf (aref (deftape.midi::%mc-rx-suppress-until ctrl) 0) 0)
+               (mc:sync-midi-controller ctrl reel)
+               (assert-true (some (lambda (pkt) (and (= (length pkt) 6) (= (aref pkt 0) #xBF) (= (aref pkt 1) 12)))
+                                  tx-log)
+                            "Released Roto knob should resume motorized feedback")
+
+               ;; Bank paging RIGHT (0A 15) -> moves to :b2 (tracks 8..15)
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x15 #xF7))
+               (assert-true (and (= (mc:midi-controller-bank-first-track ctrl) 8)
+                                 (eq (s:session-layer reel) :b2))
+                            "Roto PAGE_RIGHT should advance to bank :b2 (first track 8)")
+
+               ;; Generic Layer-1 CC on Channel 1 (CC 24 = aux1 slot 0, CC 32 = aux2 slot 0 -> track 8)
+               (mc:feed-midi-bytes ctrl reel (u8 #xB0 24 127 #xB0 32 64))
+               (assert-true (> (s:track-state-aux1-send (svref (s:session-tracks reel) 8)) 0.99f0)
+                            "Generic CC 24 should set slot 0 (track 8) aux1-send")
+               (assert-true (< (abs (- (s:track-state-aux2-send (svref (s:session-tracks reel) 8)) 0.50f0)) 0.02f0)
+                            "Generic CC 32 should set slot 0 (track 8) aux2-send")
+
+               ;; 0 B steady-state idle gate on poll-midi-controller (connected Roto, no changes!)
+               (setf (deftape.midi::%mc-tx-hook ctrl) nil) ; remove test closure
+               (mc:poll-midi-controller ctrl reel)         ; warm up
+               (let ((b0 (sb-ext:get-bytes-consed)))
+                 (dotimes (k 2048)
+                   (mc:poll-midi-controller ctrl reel))
+                 (let ((delta (- (sb-ext:get-bytes-consed) b0)))
+                   (assert-true (zerop delta)
+                                "poll-midi-controller allocated ~d bytes across 2048 idle polls (expected 0 B)"
+                                delta)
+                   (format t "[PASS] Roto-Control SysEx v1.6 + Generic MIDI + 0 B idle gate (2048 polls = 0 B)~%")))))
 
            ;; 5. Shared service auto-start, attach-if-running, and clean restart proof
            (let* ((sock (format nil "/tmp/deftape-svc-test-~d.sock" (get-universal-time)))
