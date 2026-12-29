@@ -103,6 +103,7 @@ typedef struct {
     uint32_t port_id;
     int kind;
     int sort_key;
+    int is_af16rig;
     char label[DEFTAPE_NAME_LEN];
     char port_name[DEFTAPE_NAME_LEN];
 } pw_source_entry_t;
@@ -894,6 +895,7 @@ static void rebuild_graph_catalog_locked(deftape_engine_t *eng) {
             pw_source_entry_t *src = &eng->sources[eng->source_count++];
             src->node_id = nd->id;
             src->port_id = pt->id;
+            src->is_af16rig = (nd->is_af16rig && !is_mon) ? 1 : 0;
             snprintf(src->port_name, sizeof(src->port_name), "%s", pt->name);
 
             if (nd->is_af16rig && !is_mon) {
@@ -1877,21 +1879,39 @@ int deftape_auto_patch_rig(deftape_engine_t *eng) {
         }
     }
 
-    /* 2. Patch 16Rig AUX0..31 -> tracks 0..31, PipeWire apps / loopback -> 32..35 */
+    /* 2. Patch AF16Rig AUX0..31 -> tracks 0..31, PipeWire apps / loopback -> 32..35.
+     * Never let secondary USB audio devices (e.g. 44.1kHz Elektron Octatrack USB)
+     * overwrite AF16Rig channels or pull a mismatched clock island into the 48kHz graph! */
+    int have_af16rig_src = 0;
+    for (int i = 0; i < nsrc; i++) {
+        if (local_srcs[i].is_af16rig) { have_af16rig_src = 1; break; }
+    }
+    int slot_patched[DEFTAPE_MAX_TRACKS];
+    memset(slot_patched, 0, sizeof(slot_patched));
     int hw_patched = 0;
     int app_slot = 32;
     for (int i = 0; i < nsrc; i++) {
         pw_source_entry_t *s = &local_srcs[i];
         int aux = parse_aux_index(s->port_name);
         if ((s->kind == DEFTAPE_SRC_HW_ANALOG || s->kind == DEFTAPE_SRC_HW_ADAT) && aux >= 0 && aux < 32) {
+            if (have_af16rig_src && !s->is_af16rig) continue;
+            if (slot_patched[aux]) continue;
             if (deftape_patch_track_port(eng, aux, s->node_id, s->port_id) == 0) {
+                slot_patched[aux] = 1;
                 patched++;
                 hw_patched++;
             }
         } else if (s->kind == DEFTAPE_SRC_PW_APP && app_slot < DEFTAPE_MAX_TRACKS) {
-            if (deftape_patch_track_port(eng, app_slot++, s->node_id, s->port_id) == 0) patched++;
+            if (deftape_patch_track_port(eng, app_slot, s->node_id, s->port_id) == 0) {
+                slot_patched[app_slot] = 1;
+                app_slot++;
+                patched++;
+            }
         } else if (s->kind == DEFTAPE_SRC_HW_LOOPBACK && app_slot < DEFTAPE_MAX_TRACKS) {
-            if (deftape_patch_track_port(eng, app_slot++, s->node_id, s->port_id) == 0) {
+            if (have_af16rig_src && !s->is_af16rig) continue;
+            if (deftape_patch_track_port(eng, app_slot, s->node_id, s->port_id) == 0) {
+                slot_patched[app_slot] = 1;
+                app_slot++;
                 patched++;
                 hw_patched++;
             }

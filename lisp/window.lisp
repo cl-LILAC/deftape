@@ -1963,7 +1963,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
 (defun deftape-package-version ()
   "Return the active DEFTAPE Tier 2 package SemVer string."
-  "0.3.1")
+  "0.3.2")
 
 (defun deftape-package-self-check ()
   "Headlessly verify DEFTAPE UI instantiation, PS1/PS2 3D deck rendering, sprite atlas,
