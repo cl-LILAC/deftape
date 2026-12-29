@@ -245,6 +245,7 @@
    #:make-midi-controller
    #:midi-controller-connected-p
    #:midi-controller-roto-connected-p
+   #:midi-controller-tx-pending-p
    #:midi-controller-device-path
    #:midi-controller-status-text
    #:midi-controller-mode-label

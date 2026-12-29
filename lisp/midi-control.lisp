@@ -109,7 +109,17 @@
    (switch-mode       :initform :mute  :accessor midi-controller-switch-mode)     ; :mute | :solo | :arm
    (send-index        :initform 0      :accessor midi-controller-send-index)      ; 0=Octa A/B, 1=Octa C/D
    (focus-mode-p      :initform nil    :accessor midi-controller-focus-mode-p)
+   (plugin-mode-p     :initform nil    :accessor %mc-plugin-mode-p)
    (bank-first-track  :initform 0      :accessor midi-controller-bank-first-track)
+   ;; Pre-allocated 32-slot x 128B non-blocking SysEx TX pacing ring queue (5 ms spacing)
+   (tx-q-bufs         :initform (let ((v (make-array 32)))
+                                  (dotimes (i 32 v)
+                                    (setf (svref v i) (make-array 128 :element-type '(unsigned-byte 8)))))
+                      :reader %mc-tx-q-bufs)
+   (tx-q-lens         :initform (make-array 32 :element-type 'fixnum :initial-element 0) :reader %mc-tx-q-lens)
+   (tx-q-head         :initform 0      :accessor %mc-tx-q-head)
+   (tx-q-tail         :initform 0      :accessor %mc-tx-q-tail)
+   (tx-q-last-tick    :initform 0      :accessor %mc-tx-q-last-tick)
    ;; Pre-allocated raw MIDI parser state (0 B steady-state)
    (rx-buf            :initform (make-array 512 :element-type '(unsigned-byte 8)) :reader %mc-rx-buf)
    (tx-buf            :initform (make-array 256 :element-type '(unsigned-byte 8)) :reader %mc-tx-buf)
@@ -147,12 +157,17 @@
   "Return T when CTRL has an open ALSA RawMIDI file descriptor (or active test TX hook)."
   (and ctrl (or (>= (%mc-fd ctrl) 0) (not (null (%mc-tx-hook ctrl))))))
 
+(defun midi-controller-tx-pending-p (ctrl)
+  "Return T when CTRL has queued SysEx packets awaiting paced transmission."
+  (and ctrl (/= (the fixnum (%mc-tx-q-head ctrl)) (the fixnum (%mc-tx-q-tail ctrl)))))
+
 (defun midi-controller-mode-label (ctrl)
   "Return a short cached ASCII mode label for CTRL."
   (cond
     ((or (null ctrl) (not (midi-controller-connected-p ctrl))) "ROTO: IDLE")
     ((midi-controller-roto-connected-p ctrl)
      (cond
+       ((%mc-plugin-mode-p ctrl) "ROTO: PLUGIN (MIX)")
        ((midi-controller-focus-mode-p ctrl) "ROTO: FOCUS")
        ((= (midi-controller-all-tracks-mode ctrl) 1) "ROTO: MASTER")
        ((eq (midi-controller-knob-mode ctrl) :send)
@@ -199,6 +214,44 @@
     (when (and (>= fd 0) (plusp len))
       (sb-sys:with-pinned-objects (vec)
         (sb-unix:unix-write fd (sb-sys:vector-sap vec) 0 len)))))
+
+(defun %tx-sysex-buf (ctrl vec len)
+  "Send SysEx buffer LEN bytes immediately on test hook, or enqueue with 5 ms hardware pacing on live fd."
+  (declare (type (simple-array (unsigned-byte 8) (*)) vec)
+           (type fixnum len))
+  (if (or (%mc-tx-hook ctrl) (< (%mc-fd ctrl) 0))
+      (%tx-bytes ctrl vec len)
+      (let* ((head (the fixnum (%mc-tx-q-head ctrl)))
+             (tail (the fixnum (%mc-tx-q-tail ctrl)))
+             (next (logand (1+ tail) 31)))
+        ;; If queue is empty and >=5 ms since last SysEx, send immediately!
+        (let ((now (get-internal-real-time))
+              (min-dt (floor internal-time-units-per-second 200))) ; 5 ms
+          (if (and (= head tail) (>= (- now (%mc-tx-q-last-tick ctrl)) min-dt))
+              (progn
+                (setf (%mc-tx-q-last-tick ctrl) now)
+                (%tx-bytes ctrl vec len))
+              (when (and (/= next head) (<= len 128))
+                (let ((dst (svref (%mc-tx-q-bufs ctrl) tail)))
+                  (declare (type (simple-array (unsigned-byte 8) (*)) dst))
+                  (dotimes (i len)
+                    (setf (aref dst i) (aref vec i)))
+                  (setf (aref (%mc-tx-q-lens ctrl) tail) len
+                        (%mc-tx-q-tail ctrl) next))))))))
+
+(defun %drain-tx-queue (ctrl)
+  "Drain at most one paced SysEx packet every 5 ms (0 B steady-state when empty)."
+  (let ((head (the fixnum (%mc-tx-q-head ctrl)))
+        (tail (the fixnum (%mc-tx-q-tail ctrl))))
+    (when (/= head tail)
+      (let ((now (get-internal-real-time))
+            (min-dt (floor internal-time-units-per-second 200))) ; 5 ms
+        (when (>= (- now (%mc-tx-q-last-tick ctrl)) min-dt)
+          (let ((buf (svref (%mc-tx-q-bufs ctrl) head))
+                (len (aref (%mc-tx-q-lens ctrl) head)))
+            (setf (%mc-tx-q-head ctrl) (logand (1+ head) 31)
+                  (%mc-tx-q-last-tick ctrl) now)
+            (%tx-bytes ctrl buf len)))))))
 
 (defun %tx-cc (ctrl status cc val)
   "Send a 3-byte MIDI CC message without heap allocation."
@@ -256,7 +309,7 @@
         (setf (aref buf pos) (logand b #x7F))
         (incf pos)))
     (setf (aref buf pos) #xF7)
-    (%tx-bytes ctrl buf (1+ pos))))
+    (%tx-sysex-buf ctrl buf (1+ pos))))
 
 (defun %tx-roto-track-details (ctrl track-idx name color-scheme grouped-p)
   "Send 0A 07 TRACK_DETAILS <ti:2> <13B name> <color> <grouped>."
@@ -274,7 +327,25 @@
       (setf (aref buf pos) (logand color-scheme #x7F)
             (aref buf (+ pos 1)) (if grouped-p 1 0)
             (aref buf (+ pos 2)) #xF7)
-      (%tx-bytes ctrl buf (+ pos 3)))))
+      (%tx-sysex-buf ctrl buf (+ pos 3)))))
+
+(defun %tx-roto-daw-select-track (ctrl track-idx name color-scheme grouped-p)
+  "Send 0C 04 DAW_SELECT_TRACK <ti:2> <13B name> <color> <grouped> (matches ROTO_CONTROL.py _return_tracks)."
+  (let ((buf (%mc-tx-buf ctrl)))
+    (setf (aref buf 0) #xF0
+          (aref buf 1) +mi-sysex-1+
+          (aref buf 2) +mi-sysex-2+
+          (aref buf 3) +mi-sysex-3+
+          (aref buf 4) +roto-dev-id+
+          (aref buf 5) +grp-mixer+
+          (aref buf 6) +mix-daw-select-track+
+          (aref buf 7) (logand (ash track-idx -7) #x7F)
+          (aref buf 8) (logand track-idx #x7F))
+    (let ((pos (%write-ascii-13! buf 9 name)))
+      (setf (aref buf pos) (logand color-scheme #x7F)
+            (aref buf (+ pos 1)) (if grouped-p 1 0)
+            (aref buf (+ pos 2)) #xF7)
+      (%tx-sysex-buf ctrl buf (+ pos 3)))))
 
 (defun %tx-roto-send-names (ctrl sess)
   "Send 0C 08 SEND_TRACK_NAMES with OCTA A/B and OCTA C/D."
@@ -293,7 +364,7 @@
       (dotimes (i 6)
         (setf pos (%write-ascii-13! buf pos "")))
       (setf (aref buf pos) #xF7)
-      (%tx-bytes ctrl buf (1+ pos)))))
+      (%tx-sysex-buf ctrl buf (1+ pos)))))
 
 (defun %tx-roto-show-value (ctrl is-btn-p slot text)
   "Send 0A 18 SHOW_CONTROL_VALUE so Roto's OLED shows live dB / Pan / Octa Send while touched."
@@ -309,7 +380,7 @@
           (aref buf 8) (logand slot #x7F))
     (let ((pos (%write-ascii-13! buf 9 text)))
       (setf (aref buf pos) #xF7)
-      (%tx-bytes ctrl buf (1+ pos)))))
+      (%tx-sysex-buf ctrl buf (1+ pos)))))
 
 (defun %tx-roto-transport (ctrl sess)
   "Send 0A 0B TRANSPORT_STATUS <play stop rec 0 0 0 0 0>."
@@ -448,25 +519,29 @@
           (snames (%mc-shadow-names ctrl))
           (scols (%mc-shadow-colors ctrl)))
       (if (= am 1)
-          ;; Master / Aux Return mode: Slot 0=MASTER, Slot 1=OCTA A/B, Slot 2=OCTA C/D
+          ;; Master / Aux Return mode (Ableton order: Returns first, Master last!)
+          ;; Slot 0=OCTA A/B, Slot 1=OCTA C/D, Slot 2=MASTER
           (progn
             (%tx-roto-sysex ctrl +grp-general+ +cmd-num-tracks+ 0 3)
             (%tx-roto-sysex ctrl +grp-general+ +cmd-first-track+ 0 0)
-            (%tx-roto-track-details ctrl 0 "MASTER" +col-master+ nil)
-            (%tx-roto-track-details ctrl 1 (s:session-aux1-name sess) +col-aux1+ nil)
-            (%tx-roto-track-details ctrl 2 (s:session-aux2-name sess) +col-aux2+ nil)
-            (setf (aref snames 0) "MASTER" (aref scols 0) +col-master+
-                  (aref snames 1) (s:session-aux1-name sess) (aref scols 1) +col-aux1+
-                  (aref snames 2) (s:session-aux2-name sess) (aref scols 2) +col-aux2+)
+            (%tx-roto-track-details ctrl 0 (s:session-aux1-name sess) +col-aux1+ nil)
+            (%tx-roto-track-details ctrl 1 (s:session-aux2-name sess) +col-aux2+ nil)
+            (%tx-roto-track-details ctrl 2 "MASTER" +col-master+ nil)
+            (setf (aref snames 0) (s:session-aux1-name sess) (aref scols 0) +col-aux1+
+                  (aref snames 1) (s:session-aux2-name sess) (aref scols 1) +col-aux2+
+                  (aref snames 2) "MASTER" (aref scols 2) +col-master+)
             (loop for i from 3 below 8 do (setf (aref snames i) nil (aref scols i) -1))
-            (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+))
+            (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
+            (%tx-roto-daw-select-track ctrl 2 "MASTER" +col-master+ nil))
           ;; Audio tracks mode
           (let* ((first-tr (if (eq (s:session-layer sess) :active)
                                0
                                (midi-controller-bank-first-track ctrl)))
                  (total (if (eq (s:session-layer sess) :active)
                             (max 1 (min 8 (s:visible-strip-count sess)))
-                            eng:+max-tracks+)))
+                            eng:+max-tracks+))
+                 (sel-idx (max 0 (min (1- eng:+max-tracks+) (s:session-selected-track sess))))
+                 (sel-tr (svref (s:session-tracks sess) sel-idx)))
             (%tx-roto-sysex ctrl +grp-general+ +cmd-num-tracks+
                             (logand (ash total -7) #x7F) (logand total #x7F))
             (%tx-roto-sysex ctrl +grp-general+ +cmd-first-track+
@@ -483,7 +558,10 @@
                             (aref scols slot) col))
                     (setf (aref snames slot) nil
                           (aref scols slot) -1))))
-            (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)))
+            (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
+            (%tx-roto-daw-select-track ctrl sel-idx (s:track-state-name sel-tr)
+                                       (%track-color-scheme sel-tr)
+                                       (s:track-state-stereo-head-p sel-tr))))
       (setf (%mc-shadow-bank-first ctrl) (midi-controller-bank-first-track ctrl)
             (%mc-shadow-layer ctrl) (s:session-layer sess)))))
 
@@ -502,9 +580,9 @@
          (otherwise -1))))
     ((= (midi-controller-all-tracks-mode ctrl) 1)
      (case slot
-       (0 (%float->u14 (s:session-master-gain sess)))
-       (1 (%float->u14 (/ (s:session-aux1-gain sess) 1.5f0)))
-       (2 (%float->u14 (/ (s:session-aux2-gain sess) 1.5f0)))
+       (0 (%float->u14 (/ (s:session-aux1-gain sess) 1.5f0)))
+       (1 (%float->u14 (/ (s:session-aux2-gain sess) 1.5f0)))
+       (2 (%float->u14 (s:session-master-gain sess)))
        (otherwise -1)))
     (t
      (let ((ti (%slot->track-index ctrl sess slot)))
@@ -533,10 +611,10 @@
          (otherwise 0))))
     ((= (midi-controller-all-tracks-mode ctrl) 1)
      (case slot
-       (0 (if (s:session-master-dim-p sess) 1 0))
-       (1 (if (s:session-master-mono-p sess) 1 0))
-       (2 (if (s:session-aux1-pre-p sess) 1 0))
-       (3 (if (s:session-aux2-pre-p sess) 1 0))
+       (0 (if (s:session-aux1-pre-p sess) 1 0))
+       (1 (if (s:session-aux2-pre-p sess) 1 0))
+       (2 (if (s:session-master-dim-p sess) 1 0))
+       (3 (if (s:session-master-mono-p sess) 1 0))
        (otherwise 0)))
     (t
      (let ((ti (%slot->track-index ctrl sess slot)))
@@ -566,9 +644,9 @@
                    (otherwise nil))))
               ((= (midi-controller-all-tracks-mode ctrl) 1)
                (case slot
-                 (0 (s:session-master-db-text sess))
-                 (1 (format nil "A/B ~d%" (round (* (s:session-aux1-gain sess) 100.0f0))))
-                 (2 (format nil "C/D ~d%" (round (* (s:session-aux2-gain sess) 100.0f0))))
+                 (0 (format nil "A/B ~d%" (round (* (s:session-aux1-gain sess) 100.0f0))))
+                 (1 (format nil "C/D ~d%" (round (* (s:session-aux2-gain sess) 100.0f0))))
+                 (2 (s:session-master-db-text sess))
                  (otherwise nil)))
               (t
                (let ((ti (%slot->track-index ctrl sess slot)))
@@ -608,7 +686,8 @@
              ((= cmd +cmd-ping-daw+)
               (%tx-roto-sysex ctrl +grp-general+ +cmd-daw-ping-resp+ +daw-type-ableton+))
              ((= cmd +cmd-roto-daw-connected+)
-              (setf (midi-controller-roto-connected-p ctrl) t)
+              (setf (midi-controller-roto-connected-p ctrl) t
+                    (%mc-plugin-mode-p ctrl) nil)
               (%reset-shadows ctrl)
               (%tx-roto-sysex ctrl +grp-mixer+ +mix-vu-points+ 87 113)
               (%tx-roto-sysex ctrl +grp-mixer+ +mix-num-sends+ 2)
@@ -649,6 +728,15 @@
               (%tx-roto-transport ctrl sess)
               nil)))
 
+          ;; PLUGIN (0x0B): DEFTAPE has no VSTs; report status clearly so user knows to press MIX
+          ((= grp +grp-plugin+)
+           (when (= cmd #x01)
+             (setf (%mc-plugin-mode-p ctrl) t)
+             (%update-status-text ctrl sess)
+             (%tx-roto-sysex ctrl +grp-plugin+ #x02 0) ; NUM_DEVICES = 0
+             (%tx-roto-sysex ctrl +grp-plugin+ #x06)   ; PLUGIN_DETAILS_END
+             t))
+
           ;; MIXER (0x0C)
           ((= grp +grp-mixer+)
            (cond
@@ -656,8 +744,9 @@
               (let ((am (aref buf 7))
                     (km (aref buf 8))
                     (sm (aref buf 9))
-                    (si (aref buf 10)))
-                (setf (midi-controller-focus-mode-p ctrl) nil
+                    (si (if (>= len 12) (aref buf 10) 0)))
+                (setf (%mc-plugin-mode-p ctrl) nil
+                      (midi-controller-focus-mode-p ctrl) nil
                       (midi-controller-all-tracks-mode ctrl) am
                       (midi-controller-knob-mode ctrl) (case km (0 :level) (1 :pan) (2 :send) (otherwise :level))
                       (midi-controller-switch-mode ctrl) (case sm (0 :mute) (1 :solo) (2 :arm) (otherwise :mute))
@@ -670,15 +759,18 @@
                 (sync-midi-controller ctrl sess :force t)
                 t))
              ((= cmd +mix-set-track-focus+)
-              (setf (midi-controller-focus-mode-p ctrl) t)
+              (setf (%mc-plugin-mode-p ctrl) nil
+                    (midi-controller-focus-mode-p ctrl) t)
               (%update-status-text ctrl sess)
               (%reset-shadows ctrl)
               (%tx-roto-sysex ctrl +grp-mixer+ +mix-num-sends+ 2)
               (%tx-roto-send-names ctrl sess)
+              (%push-roto-bank-details ctrl sess)
               (sync-midi-controller ctrl sess :force t)
               t)
              ((and (= cmd +mix-set-all-mode+) (>= len 8))
-              (setf (midi-controller-all-tracks-mode ctrl) (aref buf 7))
+              (setf (%mc-plugin-mode-p ctrl) nil
+                    (midi-controller-all-tracks-mode ctrl) (aref buf 7))
               (%update-status-text ctrl sess)
               (%reset-shadows ctrl)
               (%push-roto-bank-details ctrl sess)
@@ -706,9 +798,9 @@
            (4 (s:set-track-trim sess ti val)))))
       ((= (midi-controller-all-tracks-mode ctrl) 1)
        (case slot
-         (0 (s:set-master-gain sess val))
-         (1 (s:set-aux-gain sess 0 (* val 1.5f0)))
-         (2 (s:set-aux-gain sess 1 (* val 1.5f0)))))
+         (0 (s:set-aux-gain sess 0 (* val 1.5f0)))
+         (1 (s:set-aux-gain sess 1 (* val 1.5f0)))
+         (2 (s:set-master-gain sess val))))
       (t
        (let ((ti (%slot->track-index ctrl sess slot)))
          (when (>= ti 0)
@@ -738,10 +830,10 @@
                (3 (s:toggle-track-monitor sess ti)))))
           ((= (midi-controller-all-tracks-mode ctrl) 1)
            (case slot
-             (0 (s:toggle-master-dim sess))
-             (1 (s:toggle-master-mono sess))
-             (2 (s:toggle-aux-pre sess 0))
-             (3 (s:toggle-aux-pre sess 1))))
+             (0 (s:toggle-aux-pre sess 0))
+             (1 (s:toggle-aux-pre sess 1))
+             (2 (s:toggle-master-dim sess))
+             (3 (s:toggle-master-mono sess))))
           (t
            (let ((ti (%slot->track-index ctrl sess slot)))
              (when (>= ti 0)
@@ -1008,12 +1100,12 @@ to Roto-Control. Allocates 0 B when state is unchanged."
             (cond
               ((= (midi-controller-all-tracks-mode ctrl) 1)
                (case slot
-                 (0 (setf pl (the single-float (s:session-master-peak-l sess))
-                          pr (the single-float (s:session-master-peak-r sess))))
-                 (1 (setf pl (the single-float (s:session-aux1-peak-l sess))
+                 (0 (setf pl (the single-float (s:session-aux1-peak-l sess))
                           pr (the single-float (s:session-aux1-peak-r sess))))
-                 (2 (setf pl (the single-float (s:session-aux2-peak-l sess))
-                          pr (the single-float (s:session-aux2-peak-r sess))))))
+                 (1 (setf pl (the single-float (s:session-aux2-peak-l sess))
+                          pr (the single-float (s:session-aux2-peak-r sess))))
+                 (2 (setf pl (the single-float (s:session-master-peak-l sess))
+                          pr (the single-float (s:session-master-peak-r sess))))))
               (t
                (let ((ti (%slot->track-index ctrl sess slot)))
                  (when (>= ti 0)
@@ -1057,4 +1149,5 @@ Returns T if DEFTAPE session state changed and UI should repaint."
             (when (feed-midi-bytes ctrl sess buf (the fixnum n))
               (setf changed t))))))
     (sync-midi-controller ctrl sess)
+    (%drain-tx-queue ctrl)
     changed))

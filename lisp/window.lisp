@@ -1425,21 +1425,28 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
       (app-view (win:native-window-app w)))))
 
 (defun moving-p (session)
-  "Return T when DEFTAPE requires high-rate repainting (playing/recording/head-motion/metering)."
+  "Return T when DEFTAPE requires high-rate repainting (playing/recording/head-motion/metering/MIDI TX burst)."
   (ignore-errors
     (let ((v (live-view session)))
-      (and v (s:session-moving-p (view-reel v))))))
+      (when v
+        (let ((reel (view-reel v)))
+          (or (s:session-moving-p reel)
+              (mc:midi-controller-tx-pending-p (s:session-midi-ctrl reel))))))))
 
 (defun poll (session)
   "Session poller: pull atomic telemetry from C engine and MIDI/Roto-Control, repaint only on change."
   (ignore-errors
     (let ((v (live-view session)))
       (when v
-        (let* ((reel (view-reel v))
-               (c1 (s:poll-telemetry reel))
-               (c2 (mc:poll-midi-controller (s:session-midi-ctrl reel) reel)))
-          (when (or c1 c2)
-            (ui-invalidate v)))))))
+        (let ((reel (view-reel v)))
+          ;; Auto-attach MIDI/Roto-Control on first poll after live Tier 2 hot-reload
+          (when (null (s:session-midi-ctrl reel))
+            (mc:reconnect-midi-controller reel)
+            (ui-invalidate v))
+          (let ((c1 (s:poll-telemetry reel))
+                (c2 (mc:poll-midi-controller (s:session-midi-ctrl reel) reel)))
+            (when (or c1 c2)
+              (ui-invalidate v))))))))
 
 (define-command open-deftape ((object presentation-object)) ()
   "Open the DEFTAPE Portastudio 3240 workstation."
@@ -1469,7 +1476,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
 (defun deftape-package-version ()
   "Return the active DEFTAPE Tier 2 package SemVer string."
-  "0.2.0")
+  "0.2.1")
 
 (defun deftape-package-self-check ()
   "Headlessly verify DEFTAPE UI instantiation, PS1/PS2 3D deck rendering, sprite atlas,

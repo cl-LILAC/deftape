@@ -164,7 +164,16 @@
                (assert-true (tx-has-ascii-p "OCTA C/D") "Send names must include OCTA C/D")
                (assert-true (tx-has-sysex-p #x0A #x07) "Expected TRACK_DETAILS (0A 07)")
                (assert-true (tx-has-sysex-p #x0A #x08) "Expected TRACK_DETAILS_END (0A 08)")
+               (assert-true (tx-has-sysex-p #x0C #x04) "Expected DAW_SELECT_TRACK (0C 04)")
                (assert-true (tx-has-sysex-p #x0A #x0B) "Expected TRANSPORT_STATUS (0A 0B)")
+
+               ;; PLUGIN mode (0B 01) should cleanly report ROTO: PLUGIN (MIX) and recover on 0C 01
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0B #x01 0 #xF7))
+               (assert-true (string= (s:session-roto-status-text reel) "ROTO: PLUGIN (MIX)")
+                            "PLUGIN mode should report ROTO: PLUGIN (MIX)")
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 0 0 0 #xF7))
+               (assert-true (string= (s:session-roto-status-text reel) "ROTO: MIX")
+                            "Returning to MIX mode should restore ROTO: MIX")
 
                ;; Switch layer to :b1 so slot 0 = track 0
                (setf (s:session-layer reel) :b1)
