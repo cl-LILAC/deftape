@@ -32,7 +32,11 @@
 (defconstant +cmd-req-transport+      #x0A)
 (defconstant +cmd-transport-status+   #x0B)
 (defconstant +cmd-roto-daw-connected+ #x0C)
+(defconstant +cmd-req-fw-version+     #x0D)
+(defconstant +cmd-roto-fw-version+    #x0E)
 (defconstant +cmd-set-track-details+  #x11)
+(defconstant +cmd-reset-track-details+ #x12)
+(defconstant +cmd-set-track-colour+   #x13)
 (defconstant +cmd-page-left+          #x14)
 (defconstant +cmd-page-right+         #x15)
 (defconstant +cmd-show-ctrl-val+      #x18)
@@ -48,6 +52,8 @@
 (defconstant +mix-refresh+            #x09)
 (defconstant +mix-vu-points+          #x0B)
 (defconstant +mix-vu-states+          #x0C)
+(defconstant +mix-vol-0db-pos+        #x0D)
+(defconstant +mix-daw-select-focus+   #x0A)
 
 ;; Mix Mode MIDI Channel 16 CCs (0xBF)
 (defconstant +roto-cc-status+   #xBF)
@@ -59,6 +65,7 @@
 (defconstant +roto-meter-0+     65)  ; CC 65..80 (L, R per slot)
 
 (defconstant +daw-type-ableton+ #x01)
+(defconstant +daw-type-cubase+  #x05)
 (defconstant +roto-name-len+    12)
 (defconstant +tx-q-slots+       64)
 (defconstant +o-cloexec-linux+  #x80000)
@@ -122,10 +129,15 @@
    ;; Roto Mix Mode state
    (all-tracks-mode   :initform 0      :accessor midi-controller-all-tracks-mode) ; 0=audio, 1=master/aux
    (knob-mode         :initform :level :accessor midi-controller-knob-mode)       ; :level | :pan | :send
-   (switch-mode       :initform :mute  :accessor midi-controller-switch-mode)     ; :mute | :solo | :arm
+   (switch-mode       :initform :mute  :accessor midi-controller-switch-mode)     ; :mute | :solo | :arm | :mon
    (send-index        :initform 0      :accessor midi-controller-send-index)      ; 0..7 configurable aux bus
    (focus-mode-p      :initform nil    :accessor midi-controller-focus-mode-p)
    (plugin-mode-p     :initform nil    :accessor %mc-plugin-mode-p)
+   (cubase-mode-p     :initform nil    :accessor %mc-cubase-mode-p)
+   (fw-major          :initform 0      :accessor %mc-fw-major)
+   (fw-minor          :initform 0      :accessor %mc-fw-minor)
+   (fw-patch          :initform 0      :accessor %mc-fw-patch)
+   (ping-pending-p    :initform nil    :accessor %mc-ping-pending-p)
    (bank-first-track  :initform 0      :accessor midi-controller-bank-first-track)
    ;; Pre-allocated 64-slot x 128B non-blocking SysEx TX pacing ring queue (5 ms spacing)
    (tx-q-bufs         :initform (let ((v (make-array +tx-q-slots+)))
@@ -276,6 +288,11 @@ Returns (values fd errno)."
       (setf (%mc-fd ctrl) -1)))
   (setf (midi-controller-roto-connected-p ctrl) nil
         (%mc-plugin-mode-p ctrl) nil
+        (%mc-cubase-mode-p ctrl) nil
+        (%mc-fw-major ctrl) 0
+        (%mc-fw-minor ctrl) 0
+        (%mc-fw-patch ctrl) 0
+        (%mc-ping-pending-p ctrl) nil
         (%mc-last-open-errno ctrl) 0
         (%mc-last-retry-tick ctrl) (get-internal-real-time))
   (%flush-tx-queue ctrl)
@@ -477,6 +494,58 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
             (aref buf (+ pos 2)) #xF7)
       (%tx-sysex-buf ctrl buf (+ pos 3)))))
 
+(defun %tx-roto-reset-track-details (ctrl slot-idx)
+  "Send 0A 12 RESET_TRACK_DETAILS <ti:2> to clear an empty slot in Cubase mode."
+  (%tx-roto-sysex ctrl +grp-general+ +cmd-reset-track-details+
+                  (logand (ash slot-idx -7) #x7F) (logand slot-idx #x7F)))
+
+(defun %color-scheme->rgb (scheme)
+  "Map DEFTAPE Roto colour-scheme index to crisp 24-bit RGB bytes (0 B)."
+  (case scheme
+    (14 (values #xFF #x36 #x34)) ; armed crimson
+    (22 (values #x10 #xA4 #xE5)) ; analog cyan-blue
+    (1  (values #xFF #xA5 #x27)) ; adat amber
+    (19 (values #x3F #xC3 #x00)) ; pipewire emerald
+    (27 (values #xD8 #xD0 #xC8)) ; master titanium
+    (21 (values #x19 #xE9 #xF6)) ; aux1 bright cyan
+    (3  (values #xFF #xF4 #x77)) ; aux2 warm gold
+    (10 (values #xB4 #x5A #xFF)) ; aux3 vivid violet
+    (13 (values #xFF #x60 #x88)) ; aux6 rose
+    (24 (values #x5C #xEA #xD2)) ; aux8 mint
+    (otherwise (values #x4A #xC8 #xF0))))
+
+(defun %tx-roto-set-track-colour (ctrl slot-idx scheme)
+  "Send 0A 13 SET_TRACK_COLOUR <ti:2> <r_hi r_lo g_hi g_lo b_hi b_lo> (Cubase 4.0+ 24-bit RGB)."
+  (multiple-value-bind (r g b) (%color-scheme->rgb scheme)
+    (%tx-roto-sysex ctrl +grp-general+ +cmd-set-track-colour+
+                    (logand (ash slot-idx -7) #x7F) (logand slot-idx #x7F)
+                    (logand (ash r -7) 1) (logand r #x7F)
+                    (logand (ash g -7) 1) (logand g #x7F)
+                    (logand (ash b -7) 1) (logand b #x7F))))
+
+(defun %tx-roto-daw-select-focus (ctrl slot-idx name scheme)
+  "Send 0C 0A DAW_SELECT_FOCUS_TRACK <ti:2> <13B name> <r:2 g:2 b:2> (Cubase 4.0+ focus header)."
+  (multiple-value-bind (r g b) (%color-scheme->rgb scheme)
+    (let ((buf (%mc-tx-buf ctrl)))
+      (setf (aref buf 0) #xF0
+            (aref buf 1) +mi-sysex-1+
+            (aref buf 2) +mi-sysex-2+
+            (aref buf 3) +mi-sysex-3+
+            (aref buf 4) +roto-dev-id+
+            (aref buf 5) +grp-mixer+
+            (aref buf 6) +mix-daw-select-focus+
+            (aref buf 7) (logand (ash slot-idx -7) #x7F)
+            (aref buf 8) (logand slot-idx #x7F))
+      (let ((pos (%write-ascii-13! buf 9 name)))
+        (setf (aref buf pos)       (logand (ash r -7) 1)
+              (aref buf (+ pos 1)) (logand r #x7F)
+              (aref buf (+ pos 2)) (logand (ash g -7) 1)
+              (aref buf (+ pos 3)) (logand g #x7F)
+              (aref buf (+ pos 4)) (logand (ash b -7) 1)
+              (aref buf (+ pos 5)) (logand b #x7F)
+              (aref buf (+ pos 6)) #xF7)
+        (%tx-sysex-buf ctrl buf (+ pos 7))))))
+
 (defun %tx-roto-daw-select-track (ctrl track-idx name color-scheme grouped-p)
   "Send 0C 04 DAW_SELECT_TRACK <ti:2> <13B name> <color> <grouped> (matches ROTO_CONTROL.py _return_tracks)."
   (let ((buf (%mc-tx-buf ctrl)))
@@ -593,6 +662,11 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
     (%reset-parser ctrl)
     (setf (midi-controller-roto-connected-p ctrl) nil
           (%mc-plugin-mode-p ctrl) nil
+          (%mc-cubase-mode-p ctrl) nil
+          (%mc-fw-major ctrl) 0
+          (%mc-fw-minor ctrl) 0
+          (%mc-fw-patch ctrl) 0
+          (%mc-ping-pending-p ctrl) nil
           (%mc-last-open-errno ctrl) 0
           (midi-controller-status-text ctrl) "ROTO: IDLE")))
 
@@ -675,54 +749,93 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
 ;;; ---------------------------------------------------------------------------
 
 (defun %push-roto-bank-details (ctrl sess)
-  "Send NUM_TRACKS, FIRST_TRACK, 8x TRACK_DETAILS, TRACK_DETAILS_END for current bank/mode."
+  "Send NUM_TRACKS + 8 bank slots + TRACK_DETAILS_END (Cubase 4.0+ RGB slot mode or Ableton fallback)."
   (when (midi-controller-roto-connected-p ctrl)
     (let ((am (midi-controller-all-tracks-mode ctrl))
+          (cubase-p (%mc-cubase-mode-p ctrl))
           (snames (%mc-shadow-names ctrl))
           (scols (%mc-shadow-colors ctrl)))
-      (if (= am 1)
-          ;; Master / Aux Return mode (Ableton order: Aux 1..7 first, MASTER last on slot 7!)
-          (progn
-            (%tx-roto-sysex ctrl +grp-general+ +cmd-num-tracks+ 0 8)
-            (%tx-roto-sysex ctrl +grp-general+ +cmd-first-track+ 0 0)
-            (dotimes (b 7)
-              (let* ((ab (s:session-aux-bus sess b))
-                     (nm (s:aux-bus-name ab))
-                     (col (%aux-roto-color b)))
-                (%tx-roto-track-details ctrl b nm col nil)
-                (setf (aref snames b) nm (aref scols b) col)))
-            (%tx-roto-track-details ctrl 7 "MASTER" +col-master+ nil)
-            (setf (aref snames 7) "MASTER" (aref scols 7) +col-master+)
-            (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
-            (%tx-roto-daw-select-track ctrl 7 "MASTER" +col-master+ nil))
-          ;; Audio tracks mode
-          (let* ((first-tr (if (eq (s:session-layer sess) :active)
-                               0
-                               (midi-controller-bank-first-track ctrl)))
-                 (total (if (eq (s:session-layer sess) :active)
-                            (max 1 (min 8 (s:visible-strip-count sess)))
-                            eng:+max-tracks+))
-                 (sel-idx (max 0 (min (1- eng:+max-tracks+) (s:session-selected-track sess))))
-                 (sel-tr (svref (s:session-tracks sess) sel-idx)))
-            (%tx-roto-sysex ctrl +grp-general+ +cmd-num-tracks+
-                            (logand (ash total -7) #x7F) (logand total #x7F))
-            (%tx-roto-sysex ctrl +grp-general+ +cmd-first-track+
-                            (logand (ash first-tr -7) #x7F) (logand first-tr #x7F))
-            (dotimes (slot 8)
-              (let ((ti (%slot->track-index ctrl sess slot)))
-                (if (>= ti 0)
-                    (let* ((tr (svref (s:session-tracks sess) ti))
-                           (nm (s:track-state-name tr))
-                           (col (%track-color-scheme tr)))
-                      ;; Always pass grouped-p=NIL: GT=1 means an Ableton Folder Group (non-armable!), not stereo.
-                      (%tx-roto-track-details ctrl (+ first-tr slot) nm col nil)
-                      (setf (aref snames slot) nm
-                            (aref scols slot) col))
-                    (setf (aref snames slot) nil
-                          (aref scols slot) -1))))
-            (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
-            (%tx-roto-daw-select-track ctrl sel-idx (s:track-state-name sel-tr)
-                                       (%track-color-scheme sel-tr) nil)))
+      (cond
+        ;; Cubase 4.0+ mode: fixed 8 bank slots (0..7), SET_TRACK_DETAILS (0A 11) + 24-bit SET_TRACK_COLOUR (0A 13)
+        (cubase-p
+         (%tx-roto-sysex ctrl +grp-general+ +cmd-num-tracks+ 0 8)
+         (if (= am 1)
+             (progn
+               (dotimes (b 7)
+                 (let* ((ab (s:session-aux-bus sess b))
+                        (nm (s:aux-bus-name ab))
+                        (col (%aux-roto-color b)))
+                   (%tx-roto-set-track-details ctrl b nm 0 nil)
+                   (%tx-roto-set-track-colour ctrl b col)
+                   (setf (aref snames b) nm (aref scols b) col)))
+               (%tx-roto-set-track-details ctrl 7 "MASTER" 0 nil)
+               (%tx-roto-set-track-colour ctrl 7 +col-master+)
+               (setf (aref snames 7) "MASTER" (aref scols 7) +col-master+)
+               (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+))
+             (progn
+               (dotimes (slot 8)
+                 (let ((ti (%slot->track-index ctrl sess slot)))
+                   (if (>= ti 0)
+                       (let* ((tr (svref (s:session-tracks sess) ti))
+                              (nm (s:track-state-name tr))
+                              (col (%track-color-scheme tr)))
+                         (%tx-roto-set-track-details ctrl slot nm 0 nil)
+                         (%tx-roto-set-track-colour ctrl slot col)
+                         (setf (aref snames slot) nm
+                               (aref scols slot) col))
+                       (progn
+                         (%tx-roto-reset-track-details ctrl slot)
+                         (setf (aref snames slot) nil
+                               (aref scols slot) -1)))))
+               (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
+               (when (midi-controller-focus-mode-p ctrl)
+                 (let* ((sel-idx (max 0 (min (1- eng:+max-tracks+) (s:session-selected-track sess))))
+                        (sel-tr (svref (s:session-tracks sess) sel-idx)))
+                   (%tx-roto-daw-select-focus ctrl (mod sel-idx 8)
+                                              (s:track-state-name sel-tr)
+                                              (%track-color-scheme sel-tr)))))))
+        ;; Ableton (< 4.0.0) fallback
+        ((= am 1)
+         (%tx-roto-sysex ctrl +grp-general+ +cmd-num-tracks+ 0 8)
+         (%tx-roto-sysex ctrl +grp-general+ +cmd-first-track+ 0 0)
+         (dotimes (b 7)
+           (let* ((ab (s:session-aux-bus sess b))
+                  (nm (s:aux-bus-name ab))
+                  (col (%aux-roto-color b)))
+             (%tx-roto-track-details ctrl b nm col nil)
+             (setf (aref snames b) nm (aref scols b) col)))
+         (%tx-roto-track-details ctrl 7 "MASTER" +col-master+ nil)
+         (setf (aref snames 7) "MASTER" (aref scols 7) +col-master+)
+         (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
+         (%tx-roto-daw-select-track ctrl 7 "MASTER" +col-master+ nil))
+        (t
+         (let* ((first-tr (if (eq (s:session-layer sess) :active)
+                              0
+                              (midi-controller-bank-first-track ctrl)))
+                (total (if (eq (s:session-layer sess) :active)
+                           (max 1 (min 8 (s:visible-strip-count sess)))
+                           eng:+max-tracks+))
+                (sel-idx (max 0 (min (1- eng:+max-tracks+) (s:session-selected-track sess))))
+                (sel-tr (svref (s:session-tracks sess) sel-idx)))
+           (%tx-roto-sysex ctrl +grp-general+ +cmd-num-tracks+
+                           (logand (ash total -7) #x7F) (logand total #x7F))
+           (%tx-roto-sysex ctrl +grp-general+ +cmd-first-track+
+                           (logand (ash first-tr -7) #x7F) (logand first-tr #x7F))
+           (dotimes (slot 8)
+             (let ((ti (%slot->track-index ctrl sess slot)))
+               (if (>= ti 0)
+                   (let* ((tr (svref (s:session-tracks sess) ti))
+                          (nm (s:track-state-name tr))
+                          (col (%track-color-scheme tr)))
+                     ;; Always pass grouped-p=NIL: GT=1 means an Ableton Folder Group (non-armable!), not stereo.
+                     (%tx-roto-track-details ctrl (+ first-tr slot) nm col nil)
+                     (setf (aref snames slot) nm
+                           (aref scols slot) col))
+                   (setf (aref snames slot) nil
+                         (aref scols slot) -1))))
+           (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
+           (%tx-roto-daw-select-track ctrl sel-idx (s:track-state-name sel-tr)
+                                      (%track-color-scheme sel-tr) nil))))
       ;; Re-assert knobs & LEDs cleanly after TRACK_DETAILS_END finishes draining
       (fill (%mc-shadow-knobs ctrl) -1)
       (fill (%mc-shadow-leds ctrl) -1)
@@ -842,14 +955,37 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
           ((= grp +grp-general+)
            (cond
              ((= cmd +cmd-ping-daw+)
-              (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-daw-ping-resp+ +daw-type-ableton+)
+              ;; Query Roto firmware version first so fw >= 4.0.0 connects in Cubase mode (unlocks INPUT MON on SEL!)
+              (if (plusp (%mc-fw-major ctrl))
+                  (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-daw-ping-resp+
+                                            (if (%mc-cubase-mode-p ctrl) +daw-type-cubase+ +daw-type-ableton+))
+                  (progn
+                    (setf (%mc-ping-pending-p ctrl) t)
+                    (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-req-fw-version+)))
               nil)
+             ((and (= cmd +cmd-roto-fw-version+) (>= len 10))
+              (let ((maj (aref buf 7))
+                    (min (aref buf 8))
+                    (pat (aref buf 9)))
+                (setf (%mc-fw-major ctrl) maj
+                      (%mc-fw-minor ctrl) min
+                      (%mc-fw-patch ctrl) pat
+                      (%mc-cubase-mode-p ctrl) (>= maj 4))
+                (when (%mc-ping-pending-p ctrl)
+                  (setf (%mc-ping-pending-p ctrl) nil)
+                  (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-daw-ping-resp+
+                                            (if (%mc-cubase-mode-p ctrl) +daw-type-cubase+ +daw-type-ableton+)))
+                nil))
              ((= cmd +cmd-roto-daw-connected+)
               (%flush-tx-queue ctrl)
               (setf (midi-controller-roto-connected-p ctrl) t
                     (%mc-plugin-mode-p ctrl) nil)
               (%reset-shadows ctrl)
               (%tx-roto-sysex ctrl +grp-mixer+ +mix-vu-points+ 87 113)
+              ;; In Cubase 4.0+ mode, place the motorized 0 dB haptic detent at DEFTAPE unity (gain 0.75 = 12287)
+              (when (%mc-cubase-mode-p ctrl)
+                (%tx-roto-sysex ctrl +grp-mixer+ +mix-vol-0db-pos+
+                                (logand (ash 12287 -7) #x7F) (logand 12287 #x7F)))
               (%update-status-text ctrl sess)
               (sync-midi-controller ctrl sess :force t)
               t)
@@ -874,7 +1010,10 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                 (sync-midi-controller ctrl sess :force t)
                 t))
              ((and (= cmd +cmd-roto-select-track+) (>= len 9))
-              (let ((ti (logior (ash (aref buf 7) 7) (aref buf 8))))
+              (let* ((raw (logior (ash (aref buf 7) 7) (aref buf 8)))
+                     (ti (if (%mc-cubase-mode-p ctrl)
+                             (%slot->track-index ctrl sess raw)
+                             raw)))
                 (when (<= 0 ti (1- eng:+max-tracks+))
                   (setf (s:session-selected-track sess) ti)
                   (%reset-shadows ctrl)
@@ -907,7 +1046,7 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                       (midi-controller-focus-mode-p ctrl) nil
                       (midi-controller-all-tracks-mode ctrl) am
                       (midi-controller-knob-mode ctrl) (case km (0 :level) (1 :pan) (2 :send) (otherwise :level))
-                      (midi-controller-switch-mode ctrl) (case sm (0 :mute) (1 :solo) (2 :arm) (3 :mon) (otherwise :mute))
+                      (midi-controller-switch-mode ctrl) (case sm (0 :mute) (1 :solo) (2 :arm) (3 :mon) (4 :solo) (otherwise :mute))
                       (midi-controller-send-index ctrl) (max 0 (min (1- eng:+aux-bus-count+) si)))
                 (%update-status-text ctrl sess)
                 (%reset-shadows ctrl)
@@ -1199,6 +1338,7 @@ to Roto-Control. Defers raw CC updates until queued SysEx setup frames finish dr
          (%push-roto-bank-details ctrl sess))
         ((= (midi-controller-all-tracks-mode ctrl) 0)
          (let ((first-tr (if (eq cur-layer :active) 0 (midi-controller-bank-first-track ctrl)))
+               (cubase-p (%mc-cubase-mode-p ctrl))
                (vacant-changed nil))
            (dotimes (slot 8)
              (let ((ti (%slot->track-index ctrl sess slot)))
@@ -1210,7 +1350,11 @@ to Roto-Control. Defers raw CC updates until queued SysEx setup frames finish dr
                                (/= col (aref scols slot)))
                        (setf (aref snames slot) nm
                              (aref scols slot) col)
-                       (%tx-roto-set-track-details ctrl (+ first-tr slot) nm col nil)))
+                       (if cubase-p
+                           (progn
+                             (%tx-roto-set-track-details ctrl slot nm 0 nil)
+                             (%tx-roto-set-track-colour ctrl slot col))
+                           (%tx-roto-set-track-details ctrl (+ first-tr slot) nm col nil))))
                    (when (aref snames slot)
                      (setf vacant-changed t)))))
            (when vacant-changed
@@ -1341,6 +1485,16 @@ Returns T if DEFTAPE session state changed and UI should repaint."
       (when (%try-auto-reconnect ctrl sess now)
         (setf changed t)))
     (let ((fd (%mc-fd ctrl)))
+      ;; Auto-upgrade an existing 0.3.4 Ableton connection to Cubase 4.0+ negotiation on live Tier 2 hot-load
+      (when (and (>= fd 0)
+                 (%mc-is-roto-p ctrl)
+                 (midi-controller-roto-connected-p ctrl)
+                 (zerop (%mc-fw-major ctrl))
+                 (not (%mc-ping-pending-p ctrl)))
+        (setf (midi-controller-roto-connected-p ctrl) nil
+              (%mc-last-ping-tick ctrl) now)
+        (%flush-tx-queue ctrl)
+        (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-daw-started+))
       ;; Periodic DAW_STARTED nudge every 2s until Roto-Control connects in MIX mode
       (when (and (>= fd 0) (%mc-is-roto-p ctrl) (not (midi-controller-roto-connected-p ctrl)))
         (when (>= (- now (%mc-last-ping-tick ctrl)) (* 2 internal-time-units-per-second))
