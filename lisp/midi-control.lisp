@@ -32,6 +32,7 @@
 (defconstant +cmd-req-transport+      #x0A)
 (defconstant +cmd-transport-status+   #x0B)
 (defconstant +cmd-roto-daw-connected+ #x0C)
+(defconstant +cmd-set-track-details+  #x11)
 (defconstant +cmd-page-left+          #x14)
 (defconstant +cmd-page-right+         #x15)
 (defconstant +cmd-show-ctrl-val+      #x18)
@@ -177,6 +178,13 @@
   "Return T when CTRL has queued SysEx packets awaiting paced transmission."
   (and ctrl (/= (the fixnum (%mc-tx-q-head ctrl)) (the fixnum (%mc-tx-q-tail ctrl)))))
 
+(defun %switch-mode-tag (ctrl)
+  (case (midi-controller-switch-mode ctrl)
+    (:solo " [SOLO]")
+    (:arm  " [ARM]")
+    (:mon  " [MON]")
+    (otherwise "")))
+
 (defun midi-controller-mode-label (ctrl &optional sess)
   "Return a short cached ASCII mode label for CTRL."
   (cond
@@ -186,21 +194,25 @@
          "ROTO: BUSY"
          "ROTO: IDLE"))
     ((midi-controller-roto-connected-p ctrl)
-     (cond
-       ((%mc-plugin-mode-p ctrl) "ROTO: PLUGIN (MIX)")
-       ((midi-controller-focus-mode-p ctrl) "ROTO: FOCUS")
-       ((= (midi-controller-all-tracks-mode ctrl) 1) "ROTO: MASTER")
-       ((eq (midi-controller-knob-mode ctrl) :send)
-        (let ((si (max 0 (min (1- eng:+aux-bus-count+) (midi-controller-send-index ctrl)))))
-          (if sess
-              (format nil "ROTO: ~a" (s:aux-bus-name (s:session-aux-bus sess si)))
-              (case si
-                (0 "ROTO: OCTA A/B")
-                (1 "ROTO: OCTA C/D")
-                (2 "ROTO: REVERB")
-                (otherwise (format nil "ROTO: AUX ~d" (1+ si)))))))
-       ((eq (midi-controller-knob-mode ctrl) :pan) "ROTO: PAN")
-       (t "ROTO: MIX")))
+     (let ((sw (%switch-mode-tag ctrl)))
+       (cond
+         ((%mc-plugin-mode-p ctrl) "ROTO: PLUGIN (MIX)")
+         ((midi-controller-focus-mode-p ctrl) "ROTO: FOCUS")
+         ((= (midi-controller-all-tracks-mode ctrl) 1) "ROTO: MASTER")
+         ((eq (midi-controller-knob-mode ctrl) :send)
+          (let* ((si (max 0 (min (1- eng:+aux-bus-count+) (midi-controller-send-index ctrl))))
+                 (base (if sess
+                           (format nil "ROTO: ~a" (s:aux-bus-name (s:session-aux-bus sess si)))
+                           (case si
+                             (0 "ROTO: OCTA A/B")
+                             (1 "ROTO: OCTA C/D")
+                             (2 "ROTO: REVERB")
+                             (otherwise (format nil "ROTO: AUX ~d" (1+ si)))))))
+            (if (plusp (length sw)) (concatenate 'string base sw) base)))
+         ((eq (midi-controller-knob-mode ctrl) :pan)
+          (if (plusp (length sw)) (concatenate 'string "ROTO: PAN" sw) "ROTO: PAN"))
+         (t
+          (if (plusp (length sw)) (concatenate 'string "ROTO: MIX" sw) "ROTO: MIX")))))
     ((%mc-is-roto-p ctrl) "ROTO: WAIT MIX")
     (t "MIDI: CC")))
 
@@ -447,6 +459,24 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
             (aref buf (+ pos 2)) #xF7)
       (%tx-sysex-buf ctrl buf (+ pos 3)))))
 
+(defun %tx-roto-set-track-details (ctrl track-idx name color-scheme grouped-p)
+  "Send 0A 11 SET_TRACK_DETAILS <ti:2> <13B name> <color> <grouped> to update a single slot in-place without tearing down the bank."
+  (let ((buf (%mc-tx-buf ctrl)))
+    (setf (aref buf 0) #xF0
+          (aref buf 1) +mi-sysex-1+
+          (aref buf 2) +mi-sysex-2+
+          (aref buf 3) +mi-sysex-3+
+          (aref buf 4) +roto-dev-id+
+          (aref buf 5) +grp-general+
+          (aref buf 6) +cmd-set-track-details+
+          (aref buf 7) (logand (ash track-idx -7) #x7F)
+          (aref buf 8) (logand track-idx #x7F))
+    (let ((pos (%write-ascii-13! buf 9 name)))
+      (setf (aref buf pos) (logand color-scheme #x7F)
+            (aref buf (+ pos 1)) (if grouped-p 1 0)
+            (aref buf (+ pos 2)) #xF7)
+      (%tx-sysex-buf ctrl buf (+ pos 3)))))
+
 (defun %tx-roto-daw-select-track (ctrl track-idx name color-scheme grouped-p)
   "Send 0C 04 DAW_SELECT_TRACK <ti:2> <13B name> <color> <grouped> (matches ROTO_CONTROL.py _return_tracks)."
   (let ((buf (%mc-tx-buf ctrl)))
@@ -684,16 +714,18 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                     (let* ((tr (svref (s:session-tracks sess) ti))
                            (nm (s:track-state-name tr))
                            (col (%track-color-scheme tr)))
-                      (%tx-roto-track-details ctrl (+ first-tr slot) nm col
-                                              (s:track-state-stereo-head-p tr))
+                      ;; Always pass grouped-p=NIL: GT=1 means an Ableton Folder Group (non-armable!), not stereo.
+                      (%tx-roto-track-details ctrl (+ first-tr slot) nm col nil)
                       (setf (aref snames slot) nm
                             (aref scols slot) col))
                     (setf (aref snames slot) nil
                           (aref scols slot) -1))))
             (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
             (%tx-roto-daw-select-track ctrl sel-idx (s:track-state-name sel-tr)
-                                       (%track-color-scheme sel-tr)
-                                       (s:track-state-stereo-head-p sel-tr))))
+                                       (%track-color-scheme sel-tr) nil)))
+      ;; Re-assert knobs & LEDs cleanly after TRACK_DETAILS_END finishes draining
+      (fill (%mc-shadow-knobs ctrl) -1)
+      (fill (%mc-shadow-leds ctrl) -1)
       (setf (%mc-shadow-bank-first ctrl) (midi-controller-bank-first-track ctrl)
             (%mc-shadow-layer ctrl) (s:session-layer sess)))))
 
@@ -751,6 +783,7 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                (:mute (if (s:track-state-mute-p tr) 1 0))
                (:solo (if (s:track-state-solo-p tr) 1 0))
                (:arm  (if (s:track-state-armed-p tr) 1 0))
+               (:mon  (if (s:track-state-mon-p tr) 1 0))
                (otherwise 0))))))))
 
 (defun %push-slot-value-string (ctrl sess slot)
@@ -874,7 +907,7 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                       (midi-controller-focus-mode-p ctrl) nil
                       (midi-controller-all-tracks-mode ctrl) am
                       (midi-controller-knob-mode ctrl) (case km (0 :level) (1 :pan) (2 :send) (otherwise :level))
-                      (midi-controller-switch-mode ctrl) (case sm (0 :mute) (1 :solo) (2 :arm) (otherwise :mute))
+                      (midi-controller-switch-mode ctrl) (case sm (0 :mute) (1 :solo) (2 :arm) (3 :mon) (otherwise :mute))
                       (midi-controller-send-index ctrl) (max 0 (min (1- eng:+aux-bus-count+) si)))
                 (%update-status-text ctrl sess)
                 (%reset-shadows ctrl)
@@ -963,7 +996,8 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                (case (midi-controller-switch-mode ctrl)
                  (:mute (s:toggle-track-mute sess ti))
                  (:solo (s:toggle-track-solo sess ti))
-                 (:arm  (s:toggle-track-armed sess ti)))))))
+                 (:arm  (s:toggle-track-armed sess ti))
+                 (:mon  (s:toggle-track-monitor sess ti)))))))
         (let ((led (%slot-target-led ctrl sess slot)))
           (%tx-cc ctrl +roto-cc-status+ (+ +roto-switch-0+ slot) (if (= led 1) 127 0))
           (setf (aref (%mc-shadow-leds ctrl) slot) led))
@@ -1152,7 +1186,7 @@ to Roto-Control. Defers raw CC updates until queued SysEx setup frames finish dr
         (%tx-roto-sysex ctrl +grp-mixer+ +mix-num-sends+ eng:+aux-bus-count+)
         (%tx-roto-send-names ctrl sess)))
 
-    ;; 2) Sync bank/layer switch, Aux bus rename in Master mode, or track name/color change (AT MOST ONCE!)
+    ;; 2) Sync bank/layer switch (full push) OR in-place single-slot track name/arm-color update (0A 11)!
     (let* ((cur-layer (s:session-layer sess))
            (layer-changed (or force (not (eq cur-layer (%mc-shadow-layer ctrl)))))
            (bank-dirty (or layer-changed
@@ -1160,20 +1194,27 @@ to Roto-Control. Defers raw CC updates until queued SysEx setup frames finish dr
       (when layer-changed
         (unless (eq cur-layer :active)
           (setf (midi-controller-bank-first-track ctrl) (%layer->first-track cur-layer))))
-      (when (and (not bank-dirty) (= (midi-controller-all-tracks-mode ctrl) 0))
-        (dotimes (slot 8)
-          (let ((ti (%slot->track-index ctrl sess slot)))
-            (if (>= ti 0)
-                (let* ((tr (svref (s:session-tracks sess) ti))
-                       (nm (s:track-state-name tr))
-                       (col (%track-color-scheme tr)))
-                  (when (or (not (eq nm (aref snames slot)))
-                            (/= col (aref scols slot)))
-                    (setf bank-dirty t)))
-                (when (aref snames slot)
-                  (setf bank-dirty t))))))
-      (when bank-dirty
-        (%push-roto-bank-details ctrl sess)))
+      (cond
+        (bank-dirty
+         (%push-roto-bank-details ctrl sess))
+        ((= (midi-controller-all-tracks-mode ctrl) 0)
+         (let ((first-tr (if (eq cur-layer :active) 0 (midi-controller-bank-first-track ctrl)))
+               (vacant-changed nil))
+           (dotimes (slot 8)
+             (let ((ti (%slot->track-index ctrl sess slot)))
+               (if (>= ti 0)
+                   (let* ((tr (svref (s:session-tracks sess) ti))
+                          (nm (s:track-state-name tr))
+                          (col (%track-color-scheme tr)))
+                     (when (or (not (eq nm (aref snames slot)))
+                               (/= col (aref scols slot)))
+                       (setf (aref snames slot) nm
+                             (aref scols slot) col)
+                       (%tx-roto-set-track-details ctrl (+ first-tr slot) nm col nil)))
+                   (when (aref snames slot)
+                     (setf vacant-changed t)))))
+           (when vacant-changed
+             (%push-roto-bank-details ctrl sess))))))
 
     ;; 3) Sync Transport LEDs (SysEx)
     (let* ((e (s:session-engine sess))

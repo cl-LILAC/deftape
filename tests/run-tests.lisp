@@ -199,6 +199,15 @@
                (assert-true (tx-has-sysex-p #x0C #x04) "Expected DAW_SELECT_TRACK (0C 04)")
                (assert-true (tx-has-sysex-p #x0A #x0B) "Expected TRANSPORT_STATUS (0A 0B)")
 
+               ;; Verify TRACK_DETAILS sends grouped=0 (GT=0) even for stereo-linked tracks (so Roto allows ARM!)
+               (assert-true (every (lambda (pkt)
+                                     (or (< (length pkt) 25)
+                                         (/= (aref pkt 5) #x0A)
+                                         (/= (aref pkt 6) #x07)
+                                         (zerop (aref pkt 23))))
+                                   tx-log)
+                            "TRACK_DETAILS must send grouped=0 (not Ableton Folder Group) so stereo tracks can be armed")
+
                ;; MIX_REFRESH (0C 09) emits a clean single refresh
                (setf tx-log '())
                (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x09 #xF7))
@@ -229,30 +238,46 @@
                             "14-bit Roto LEVEL knob should set track 0 gain ~0.50")
                (assert-true (tx-has-sysex-p #x0A #x18) "Expected SHOW_CONTROL_VALUE OLED update")
 
-               ;; Switch Roto to SEND 2 (REVERB): 0C 01 00(audio) 02(send) 02(arm) 02(send2)
+               ;; Switch Roto to SEND 2 (REVERB) + ARM: 0C 01 00(audio) 02(send) 02(arm) 02(send2)
                (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 2 2 2 #xF7))
-               (assert-true (string= (s:session-roto-status-text reel) "ROTO: REVERB")
-                            "Expected ROTO: REVERB status label, got ~a" (s:session-roto-status-text reel))
+               (assert-true (string= (s:session-roto-status-text reel) "ROTO: REVERB [ARM]")
+                            "Expected ROTO: REVERB [ARM] status label, got ~a" (s:session-roto-status-text reel))
                (mc:feed-midi-bytes ctrl reel (u8 #xBF 12 96 #xBF 44 0))
                (assert-true (> (s:track-aux-send (svref (s:session-tracks reel) 0) 2) 0.70f0)
                             "Roto SEND 2 knob should drive track 0 REVERB send")
 
-               ;; Switch Roto to SEND 0 (OCTA A/B): 0C 01 00(audio) 02(send) 02(arm) 00(send0)
+               ;; Switch Roto to SEND 0 (OCTA A/B) + ARM: 0C 01 00(audio) 02(send) 02(arm) 00(send0)
                (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 2 2 0 #xF7))
-               (assert-true (string= (s:session-roto-status-text reel) "ROTO: OCTA A/B")
-                            "Expected ROTO: OCTA A/B status label")
+               (assert-true (string= (s:session-roto-status-text reel) "ROTO: OCTA A/B [ARM]")
+                            "Expected ROTO: OCTA A/B [ARM] status label, got ~a" (s:session-roto-status-text reel))
                ;; Turn knob 1 (slot 0) to max (127, 127) -> aux1-send = 1.0
                (mc:feed-midi-bytes ctrl reel (u8 #xBF 12 127 #xBF 44 127))
                (assert-true (> (s:track-state-aux1-send (svref (s:session-tracks reel) 0)) 0.99f0)
                             "Roto SEND 0 knob should drive track 0 OCTA A/B send")
-               ;; Press + release RGB button 0 in ARM mode -> toggles arm & re-asserts LED on release
+               ;; Press + release RGB button 0 in ARM mode -> toggles arm, re-asserts LED, and sync uses in-place 0A 11 (NOT bank teardown 0A 08!)
                (setf tx-log '())
                (let ((was-armed (s:track-state-armed-p (svref (s:session-tracks reel) 0))))
                  (mc:feed-midi-bytes ctrl reel (u8 #xBF 20 127 #xBF 20 0))
                  (assert-true (not (eq was-armed (s:track-state-armed-p (svref (s:session-tracks reel) 0))))
                               "Roto ARM switch should toggle track 0 armed state")
                  (assert-true (>= (length tx-log) 2)
-                              "Roto button release must re-assert LED state"))
+                              "Roto button release must re-assert LED state")
+                 (mc:sync-midi-controller ctrl reel)
+                 (assert-true (tx-has-sysex-p #x0A #x11)
+                              "Arm color change must use in-place SET_TRACK_DETAILS (0A 11)")
+                 (assert-true (not (tx-has-sysex-p #x0A #x08))
+                              "Arm color change must NOT trigger full bank teardown TRACK_DETAILS_END (0A 08)"))
+
+               ;; Switch Roto to MON (SM=3): toggles track software monitor
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 0 3 0 #xF7))
+               (assert-true (string= (s:session-roto-status-text reel) "ROTO: MIX [MON]")
+                            "Expected ROTO: MIX [MON], got ~a" (s:session-roto-status-text reel))
+               (let ((was-mon (s:track-state-mon-p (svref (s:session-tracks reel) 0))))
+                 (mc:feed-midi-bytes ctrl reel (u8 #xBF 20 127 #xBF 20 0))
+                 (assert-true (not (eq was-mon (s:track-state-mon-p (svref (s:session-tracks reel) 0))))
+                              "Roto MON switch (SM=3) should toggle track 0 monitor state"))
+               ;; Return to SEND 0 + ARM for touch-suppression test below
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 2 2 0 #xF7))
 
                ;; Capacitive touch echo suppression: hold knob 0 (CC 52 = 127), change gain in GUI, sync must NOT fight hand
                (mc:feed-midi-bytes ctrl reel (u8 #xBF 52 127))
