@@ -206,7 +206,53 @@ struct deftape_engine {
     _Atomic int pw_ready;
     _Atomic uint32_t rescan_req;
     _Atomic uint32_t catalog_gen;
+
+    /* Studio Eurorack Tuner (lock-free RT SPSC taps + off-RT YIN analysis thread) */
+    _Atomic int tuner_enabled;
+    _Atomic int tuner_audition;
+    _Atomic int tuner_ref_on;
+    _Atomic float tuner_ref_hz;
+    double tuner_ref_phase;
+    _Atomic int tuner_tracks[DEFTAPE_TUNER_SLOTS];
+    _Atomic uint32_t tuner_seq;
+    _Atomic float tuner_hz[DEFTAPE_TUNER_SLOTS];
+    _Atomic float tuner_conf[DEFTAPE_TUNER_SLOTS];
+    _Atomic float tuner_rms[DEFTAPE_TUNER_SLOTS];
+    _Atomic float tuner_scope[DEFTAPE_TUNER_SCOPE_N];
+    struct {
+        float buf[8192];
+        _Atomic uint32_t wpos;
+        _Atomic uint32_t rpos;
+    } tuner_rings[DEFTAPE_TUNER_SLOTS];
+    float tuner_hist[DEFTAPE_TUNER_SLOTS][4096];
+    uint32_t tuner_hist_fill[DEFTAPE_TUNER_SLOTS];
+    pthread_t tuner_thread;
+    _Atomic int tuner_thread_running;
+    int tuner_thread_started;
 };
+
+static inline void tuner_ring_write(deftape_engine_t *eng, int slot, const float *src, uint32_t n) {
+    uint32_t w = atomic_load_explicit(&eng->tuner_rings[slot].wpos, memory_order_relaxed);
+    uint32_t rd = atomic_load_explicit(&eng->tuner_rings[slot].rpos, memory_order_acquire);
+    uint32_t avail = 8192u - (w - rd);
+    uint32_t count = n < avail ? n : avail;
+    for (uint32_t i = 0; i < count; i++) {
+        eng->tuner_rings[slot].buf[(w + i) & 8191u] = src[i];
+    }
+    atomic_store_explicit(&eng->tuner_rings[slot].wpos, w + count, memory_order_release);
+}
+
+static inline uint32_t tuner_ring_read(deftape_engine_t *eng, int slot, float *dst, uint32_t max_n) {
+    uint32_t rd = atomic_load_explicit(&eng->tuner_rings[slot].rpos, memory_order_relaxed);
+    uint32_t w = atomic_load_explicit(&eng->tuner_rings[slot].wpos, memory_order_acquire);
+    uint32_t avail = w - rd;
+    uint32_t count = avail < max_n ? avail : max_n;
+    for (uint32_t i = 0; i < count; i++) {
+        dst[i] = eng->tuner_rings[slot].buf[(rd + i) & 8191u];
+    }
+    atomic_store_explicit(&eng->tuner_rings[slot].rpos, rd + count, memory_order_release);
+    return count;
+}
 
 /* --------------------------------------------------------------------------
  * Lock-Free SPSC Ring Helpers (RT-safe)
@@ -386,7 +432,17 @@ static void process_dsp_block(deftape_engine_t *eng,
     }
 
     float play_tmp[2048];
+    float tap_tmp[2048];
     const uint32_t chunk_cap = (uint32_t)(sizeof(play_tmp) / sizeof(play_tmp[0]));
+
+    const int tuner_on = atomic_load_explicit(&eng->tuner_enabled, memory_order_relaxed);
+    const int tuner_aud = tuner_on ? atomic_load_explicit(&eng->tuner_audition, memory_order_relaxed) : 0;
+    int tuner_tr[DEFTAPE_TUNER_SLOTS] = { -1, -1, -1, -1 };
+    if (tuner_on) {
+        for (int s = 0; s < DEFTAPE_TUNER_SLOTS; s++) {
+            tuner_tr[s] = atomic_load_explicit(&eng->tuner_tracks[s], memory_order_relaxed);
+        }
+    }
 
     for (int i = 0; i < DEFTAPE_MAX_TRACKS; i++) {
         track_state_t *tr = &eng->tracks[i];
@@ -449,6 +505,41 @@ static void process_dsp_block(deftape_engine_t *eng,
                     atomic_fetch_add_explicit(&eng->xruns, 1, memory_order_relaxed);
                 }
                 off += cnt;
+            }
+        }
+
+        /* Lock-free pre-fader Eurorack tuner tap (zero overhead when tuner_on == 0) */
+        if (tuner_on) {
+            int want_mask = 0;
+            for (int s = 0; s < DEFTAPE_TUNER_SLOTS; s++) {
+                if (tuner_tr[s] == i) want_mask |= (1 << s);
+            }
+            if (want_mask) {
+                uint32_t off = 0;
+                while (off < nframes) {
+                    uint32_t cnt = nframes - off;
+                    if (cnt > chunk_cap) cnt = chunk_cap;
+                    if (in_buf) {
+                        for (uint32_t k = 0; k < cnt; k++) {
+                            tap_tmp[k] = in_buf[off + k] * trim_lin;
+                        }
+                    } else {
+                        memset(tap_tmp, 0, cnt * sizeof(float));
+                    }
+                    for (int s = 0; s < DEFTAPE_TUNER_SLOTS; s++) {
+                        if (want_mask & (1 << s)) {
+                            tuner_ring_write(eng, s, tap_tmp, cnt);
+                        }
+                    }
+                    if (tuner_aud && (want_mask & 1) && out_l && out_r) {
+                        for (uint32_t k = 0; k < cnt; k++) {
+                            float a = tap_tmp[k] * 0.35f;
+                            out_l[off + k] += a;
+                            out_r[off + k] += a;
+                        }
+                    }
+                    off += cnt;
+                }
             }
         }
 
@@ -543,6 +634,26 @@ static void process_dsp_block(deftape_engine_t *eng,
         atomic_store_explicit(&tr->rms, rms, memory_order_relaxed);
         if (peak >= 0.995f) {
             atomic_store_explicit(&tr->clipped, 1, memory_order_relaxed);
+        }
+    }
+
+    /* Optional Studio Tuner Reference Sine Generator (clean -20 dBFS sine into monitor bus) */
+    if (tuner_on && out_l && out_r && atomic_load_explicit(&eng->tuner_ref_on, memory_order_relaxed)) {
+        float rhz = atomic_load_explicit(&eng->tuner_ref_hz, memory_order_relaxed);
+        if (rhz >= 20.0f && rhz <= 4000.0f) {
+            uint32_t sr_ref = atomic_load_explicit(&eng->sample_rate, memory_order_relaxed);
+            if (sr_ref < 8000u) sr_ref = DEFTAPE_SAMPLE_RATE;
+            const double two_pi = 6.28318530717958647692;
+            const double dphi = two_pi * (double)rhz / (double)sr_ref;
+            double ph = eng->tuner_ref_phase;
+            for (uint32_t k = 0; k < nframes; k++) {
+                float s = 0.10f * sinf((float)ph);
+                out_l[k] += s;
+                out_r[k] += s;
+                ph += dphi;
+                if (ph >= two_pi) ph -= two_pi;
+            }
+            eng->tuner_ref_phase = ph;
         }
     }
 
@@ -1300,6 +1411,7 @@ static int pw_engine_init(deftape_engine_t *eng) {
  * -------------------------------------------------------------------------- */
 
 static void *pw_setup_thread_main(void *arg);
+static void *tuner_thread_main(void *arg);
 
 static deftape_engine_t *deftape_create_impl(int enable_pipewire) {
     deftape_engine_t *eng = (deftape_engine_t *)calloc(1, sizeof(deftape_engine_t));
@@ -1308,6 +1420,13 @@ static deftape_engine_t *deftape_create_impl(int enable_pipewire) {
     eng->use_pipewire = enable_pipewire ? 1 : 0;
     atomic_store(&eng->sample_rate, DEFTAPE_SAMPLE_RATE);
     atomic_store(&eng->master_gain, 0.75f);
+    atomic_store(&eng->tuner_enabled, 0);
+    atomic_store(&eng->tuner_audition, 0);
+    atomic_store(&eng->tuner_ref_on, 0);
+    atomic_store(&eng->tuner_ref_hz, 440.0f);
+    for (int s = 0; s < DEFTAPE_TUNER_SLOTS; s++) {
+        atomic_store(&eng->tuner_tracks[s], s);
+    }
     for (int b = 0; b < DEFTAPE_MAX_AUX_BUSES; b++) {
         atomic_store(&eng->aux_gain[b], 1.0f);
         atomic_store(&eng->aux_pre[b], 1);  /* Pre-fader default so live modular sends work even with MON off */
@@ -1331,6 +1450,11 @@ static deftape_engine_t *deftape_create_impl(int enable_pipewire) {
 
     atomic_store(&eng->disk_running, 1);
     pthread_create(&eng->disk_thread, NULL, disk_thread_main, eng);
+
+    atomic_store(&eng->tuner_thread_running, 1);
+    if (pthread_create(&eng->tuner_thread, NULL, tuner_thread_main, eng) == 0) {
+        eng->tuner_thread_started = 1;
+    }
 
     if (eng->use_pipewire) {
         atomic_store(&eng->pw_setup_running, 1);
@@ -1385,6 +1509,12 @@ void deftape_destroy(deftape_engine_t *eng) {
         if (eng->pw_core) pw_core_disconnect(eng->pw_core);
         if (eng->pw_ctx) pw_context_destroy(eng->pw_ctx);
         pw_thread_loop_destroy(eng->pw_loop);
+    }
+
+    if (eng->tuner_thread_started) {
+        atomic_store(&eng->tuner_thread_running, 0);
+        pthread_join(eng->tuner_thread, NULL);
+        eng->tuner_thread_started = 0;
     }
 
     atomic_store(&eng->disk_running, 0);
@@ -2028,6 +2158,284 @@ int deftape_get_active_sink_label(deftape_engine_t *eng, char *out_buf, int buf_
     snprintf(out_buf, (size_t)buf_cap, "%s",
              eng->active_sink_label[0] ? eng->active_sink_label : "None");
     return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Studio Eurorack Tuner: Off-RT YIN Pitch Detector & Triggered Waveform Scope
+ * -------------------------------------------------------------------------- */
+
+static void tuner_analyze_slot(deftape_engine_t *eng, int slot) {
+    /* Drain new samples from lock-free RT ring into rolling 4096-sample history */
+    float tmp[2048];
+    for (;;) {
+        uint32_t got = tuner_ring_read(eng, slot, tmp, 2048u);
+        if (got == 0) break;
+        if (got >= 4096u) {
+            memcpy(eng->tuner_hist[slot], tmp + (got - 4096u), 4096u * sizeof(float));
+            eng->tuner_hist_fill[slot] = 4096u;
+        } else {
+            uint32_t keep = 4096u - got;
+            memmove(eng->tuner_hist[slot], eng->tuner_hist[slot] + got, keep * sizeof(float));
+            memcpy(eng->tuner_hist[slot] + keep, tmp, got * sizeof(float));
+            eng->tuner_hist_fill[slot] += got;
+            if (eng->tuner_hist_fill[slot] > 4096u) eng->tuner_hist_fill[slot] = 4096u;
+        }
+    }
+    if (eng->tuner_hist_fill[slot] < 3072u) {
+        return;
+    }
+
+    const int N = 3072;
+    const int W = 1280;
+    const int tau_min = 16;   /* ~3000 Hz @ 48 kHz */
+    const int tau_max = 1400; /* ~34.3 Hz (C#1) @ 48 kHz */
+    const float *src = eng->tuner_hist[slot] + (4096 - N);
+
+    /* 1) DC-block + RMS */
+    float mean = 0.0f;
+    for (int i = 0; i < N; i++) mean += src[i];
+    mean /= (float)N;
+
+    float dc[3072];
+    float sum_sq = 0.0f;
+    float peak_abs = 0.0f;
+    for (int i = 0; i < N; i++) {
+        float v = src[i] - mean;
+        dc[i] = v;
+        sum_sq += v * v;
+        float av = fabsf(v);
+        if (av > peak_abs) peak_abs = av;
+    }
+    float rms = sqrtf(sum_sq / (float)N);
+    atomic_store_explicit(&eng->tuner_rms[slot], rms, memory_order_relaxed);
+
+    if (rms < 0.002f) {
+        atomic_store_explicit(&eng->tuner_hz[slot], 0.0f, memory_order_relaxed);
+        atomic_store_explicit(&eng->tuner_conf[slot], 0.0f, memory_order_relaxed);
+        if (slot == 0) {
+            for (int k = 0; k < DEFTAPE_TUNER_SCOPE_N; k++) {
+                atomic_store_explicit(&eng->tuner_scope[k], 0.0f, memory_order_relaxed);
+            }
+        }
+        return;
+    }
+
+    /* 2) Gentle 2-pole LPF (~2.4 kHz @ 48 kHz) to smooth sharp saw/PWM/wavefolder discontinuities */
+    float lp[3072];
+    float y1 = dc[0], y2 = dc[0];
+    const float alpha = 0.30f;
+    for (int i = 0; i < N; i++) {
+        y1 += alpha * (dc[i] - y1);
+        y2 += alpha * (y1 - y2);
+        lp[i] = y2;
+    }
+
+    /* 3) YIN Difference Function d[tau] + Cumulative Mean Normalized Difference Function (CMNDF) */
+    float diff_fn[1402];
+    float cmndf[1402];
+    diff_fn[0] = 0.0f;
+    cmndf[0] = 1.0f;
+    float running_sum = 0.0f;
+    int best_tau = -1;
+    float min_val = 10.0f;
+    int global_min_tau = -1;
+    const float thresh = 0.15f;
+
+    for (int tau = 1; tau <= tau_max; tau++) {
+        float diff_sum = 0.0f;
+        /* Skip first 64 samples so both windows are past the 2-pole LPF startup transient */
+        const float *a = lp + 64;
+        const float *b = lp + 64 + tau;
+        for (int j = 0; j < W; j++) {
+            float d = a[j] - b[j];
+            diff_sum += d * d;
+        }
+        diff_fn[tau] = diff_sum;
+        running_sum += diff_sum;
+        float val = (running_sum > 1e-12f) ? (diff_sum * (float)tau / running_sum) : 1.0f;
+        cmndf[tau] = val;
+        if (tau >= tau_min) {
+            if (val < min_val) {
+                min_val = val;
+                global_min_tau = tau;
+            }
+            if (best_tau < 0 && val < thresh) {
+                /* Walk to local valley bottom so we pick the exact first fundamental minimum */
+                best_tau = tau;
+            } else if (best_tau > 0 && best_tau == tau - 1 && val < cmndf[best_tau]) {
+                best_tau = tau;
+            }
+        }
+    }
+
+    if (best_tau < 0 && global_min_tau >= tau_min && min_val < 0.35f) {
+        best_tau = global_min_tau;
+    }
+
+    float hz = 0.0f;
+    float conf = 0.0f;
+    float tau_exact = 0.0f;
+    if (best_tau >= tau_min && best_tau < tau_max) {
+        /* Textbook YIN Step 5: parabolic interpolation on un-normalized d(tau) avoids skew on sharp sawtooths! */
+        float s0 = diff_fn[best_tau - 1];
+        float s1 = diff_fn[best_tau];
+        float s2 = diff_fn[best_tau + 1];
+        float denom = 2.0f * (s0 - 2.0f * s1 + s2);
+        float delta = (fabsf(denom) > 1e-9f) ? ((s0 - s2) / denom) : 0.0f;
+        if (delta < -0.5f) delta = -0.5f;
+        if (delta >  0.5f) delta =  0.5f;
+        tau_exact = (float)best_tau + delta;
+        uint32_t sr = atomic_load_explicit(&eng->sample_rate, memory_order_relaxed);
+        if (sr < 8000u) sr = DEFTAPE_SAMPLE_RATE;
+        if (tau_exact > 1.0f) {
+            hz = (float)sr / tau_exact;
+            conf = 1.0f - cmndf[best_tau];
+            if (conf < 0.0f) conf = 0.0f;
+            if (conf > 1.0f) conf = 1.0f;
+        }
+    }
+
+    /* Smooth modest jitter when tracking the same pitch, snap instantly on note changes */
+    float prev_hz = atomic_load_explicit(&eng->tuner_hz[slot], memory_order_relaxed);
+    if (hz > 0.0f && prev_hz > 0.0f && fabsf(hz - prev_hz) < prev_hz * 0.04f) {
+        hz = prev_hz * 0.55f + hz * 0.45f;
+    }
+    atomic_store_explicit(&eng->tuner_hz[slot], hz, memory_order_relaxed);
+    atomic_store_explicit(&eng->tuner_conf[slot], conf, memory_order_relaxed);
+
+    /* 4) Focus slot 0: Rising zero-crossing triggered oscilloscope snapshot (128 samples, ~2.5 cycles) */
+    if (slot == 0) {
+        float span = (tau_exact > 16.0f) ? (tau_exact * 2.5f) : 256.0f;
+        if (span < 64.0f) span = 64.0f;
+        if (span > 1600.0f) span = 1600.0f;
+        int max_start = N - (int)ceilf(span) - 2;
+        if (max_start < 1) max_start = 1;
+        int trig = max_start / 2;
+        for (int k = max_start / 2; k < max_start; k++) {
+            if (dc[k - 1] <= 0.0f && dc[k] > 0.0f) {
+                trig = k;
+                break;
+            }
+        }
+        float inv_pk = (peak_abs > 1e-4f) ? (1.0f / peak_abs) : 1.0f;
+        for (int k = 0; k < DEFTAPE_TUNER_SCOPE_N; k++) {
+            float pos = (float)trig + ((float)k / (float)(DEFTAPE_TUNER_SCOPE_N - 1)) * span;
+            int idx = (int)pos;
+            float frac = pos - (float)idx;
+            if (idx < 0) idx = 0;
+            if (idx >= N - 1) idx = N - 2;
+            float v = (dc[idx] + frac * (dc[idx + 1] - dc[idx])) * inv_pk;
+            if (v > 1.0f) v = 1.0f; else if (v < -1.0f) v = -1.0f;
+            atomic_store_explicit(&eng->tuner_scope[k], v, memory_order_relaxed);
+        }
+    }
+}
+
+static void *tuner_thread_main(void *arg) {
+    deftape_engine_t *eng = (deftape_engine_t *)arg;
+    while (atomic_load_explicit(&eng->tuner_thread_running, memory_order_acquire)) {
+        if (atomic_load_explicit(&eng->tuner_enabled, memory_order_acquire)) {
+            for (int s = 0; s < DEFTAPE_TUNER_SLOTS; s++) {
+                int tr = atomic_load_explicit(&eng->tuner_tracks[s], memory_order_relaxed);
+                if (tr >= 0 && tr < DEFTAPE_MAX_TRACKS) {
+                    tuner_analyze_slot(eng, s);
+                } else {
+                    atomic_store_explicit(&eng->tuner_hz[s], 0.0f, memory_order_relaxed);
+                    atomic_store_explicit(&eng->tuner_conf[s], 0.0f, memory_order_relaxed);
+                    atomic_store_explicit(&eng->tuner_rms[s], 0.0f, memory_order_relaxed);
+                }
+            }
+            atomic_fetch_add_explicit(&eng->tuner_seq, 1, memory_order_release);
+        }
+        struct timespec sl = { 0, 20000000L }; /* 20 ms -> ~50 Hz when open, 0% CPU when closed */
+        nanosleep(&sl, NULL);
+    }
+    return NULL;
+}
+
+void deftape_set_tuner_enabled(deftape_engine_t *eng, int enabled) {
+    if (!eng) return;
+    int on = enabled ? 1 : 0;
+    if (!on) {
+        atomic_store_explicit(&eng->tuner_audition, 0, memory_order_relaxed);
+        atomic_store_explicit(&eng->tuner_ref_on, 0, memory_order_relaxed);
+    }
+    atomic_store_explicit(&eng->tuner_enabled, on, memory_order_release);
+}
+
+int deftape_get_tuner_enabled(deftape_engine_t *eng) {
+    return eng ? atomic_load_explicit(&eng->tuner_enabled, memory_order_acquire) : 0;
+}
+
+void deftape_set_tuner_tracks(deftape_engine_t *eng, int t0, int t1, int t2, int t3) {
+    if (!eng) return;
+    int ts[DEFTAPE_TUNER_SLOTS] = { t0, t1, t2, t3 };
+    for (int s = 0; s < DEFTAPE_TUNER_SLOTS; s++) {
+        int clamped = (ts[s] >= 0 && ts[s] < DEFTAPE_MAX_TRACKS) ? ts[s] : -1;
+        int prev = atomic_exchange_explicit(&eng->tuner_tracks[s], clamped, memory_order_relaxed);
+        if (prev != clamped) {
+            atomic_store_explicit(&eng->tuner_hz[s], 0.0f, memory_order_relaxed);
+            atomic_store_explicit(&eng->tuner_conf[s], 0.0f, memory_order_relaxed);
+            atomic_store_explicit(&eng->tuner_rms[s], 0.0f, memory_order_relaxed);
+            eng->tuner_hist_fill[s] = 0;
+        }
+    }
+}
+
+int deftape_get_tuner_track(deftape_engine_t *eng, int slot) {
+    if (!eng || slot < 0 || slot >= DEFTAPE_TUNER_SLOTS) return -1;
+    return atomic_load_explicit(&eng->tuner_tracks[slot], memory_order_relaxed);
+}
+
+void deftape_set_tuner_audition(deftape_engine_t *eng, int audition) {
+    if (!eng) return;
+    atomic_store_explicit(&eng->tuner_audition, audition ? 1 : 0, memory_order_relaxed);
+}
+
+void deftape_set_tuner_ref(deftape_engine_t *eng, int enabled, float hz) {
+    if (!eng) return;
+    if (hz >= 20.0f && hz <= 4000.0f) {
+        atomic_store_explicit(&eng->tuner_ref_hz, hz, memory_order_relaxed);
+    }
+    atomic_store_explicit(&eng->tuner_ref_on, enabled ? 1 : 0, memory_order_relaxed);
+}
+
+uint32_t deftape_get_tuner_seq(deftape_engine_t *eng) {
+    return eng ? atomic_load_explicit(&eng->tuner_seq, memory_order_acquire) : 0;
+}
+
+float deftape_get_tuner_hz(deftape_engine_t *eng, int slot) {
+    if (!eng || slot < 0 || slot >= DEFTAPE_TUNER_SLOTS) return 0.0f;
+    return atomic_load_explicit(&eng->tuner_hz[slot], memory_order_relaxed);
+}
+
+float deftape_get_tuner_conf(deftape_engine_t *eng, int slot) {
+    if (!eng || slot < 0 || slot >= DEFTAPE_TUNER_SLOTS) return 0.0f;
+    return atomic_load_explicit(&eng->tuner_conf[slot], memory_order_relaxed);
+}
+
+float deftape_get_tuner_rms(deftape_engine_t *eng, int slot) {
+    if (!eng || slot < 0 || slot >= DEFTAPE_TUNER_SLOTS) return 0.0f;
+    return atomic_load_explicit(&eng->tuner_rms[slot], memory_order_relaxed);
+}
+
+void deftape_get_tuner_scope(deftape_engine_t *eng, float *out_samples, int count) {
+    if (!eng || !out_samples || count <= 0) return;
+    int n = count < DEFTAPE_TUNER_SCOPE_N ? count : DEFTAPE_TUNER_SCOPE_N;
+    for (int k = 0; k < n; k++) {
+        out_samples[k] = atomic_load_explicit(&eng->tuner_scope[k], memory_order_relaxed);
+    }
+}
+
+void deftape_test_analyze_tuner(deftape_engine_t *eng) {
+    if (!eng) return;
+    for (int s = 0; s < DEFTAPE_TUNER_SLOTS; s++) {
+        int tr = atomic_load_explicit(&eng->tuner_tracks[s], memory_order_relaxed);
+        if (tr >= 0 && tr < DEFTAPE_MAX_TRACKS) {
+            tuner_analyze_slot(eng, s);
+        }
+    }
+    atomic_fetch_add_explicit(&eng->tuner_seq, 1, memory_order_release);
 }
 
 /* --------------------------------------------------------------------------

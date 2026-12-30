@@ -5,6 +5,8 @@
 
 (defconstant +max-tracks+ 36)
 (defconstant +aux-bus-count+ 8)
+(defconstant +tuner-slots+ 4)
+(defconstant +tuner-scope-len+ 128)
 (eval-when (:compile-toplevel :load-toplevel :execute)
   ;; Keep legacy +max-aux-buses+ exported without triggering SB-EXT:DEFCONSTANT-UNEQL
   ;; when hot-loading 0.3.1+ over a live 0.2.x image where +max-aux-buses+ was 2.
@@ -426,6 +428,63 @@ For private (non-shared) engines or when :SHUTDOWN T is passed, stops the daemon
         (sb-sys:sap-ref-single sap (+ 428 (* bus 4)))
         0.0f0)))
 
+(defun engine-shm-version (eng)
+  "Return the SHM telemetry schema version published by deftape-engined (2 = includes Studio Tuner)."
+  (let ((sap (and eng (engine-client-shm-sap eng))))
+    (if sap (sb-sys:sap-ref-32 sap 4) 0)))
+
+(defun engine-tuner-supported-p (eng)
+  "Return T when the connected deftape-engined daemon supports SHM v2 Studio Tuner telemetry."
+  (>= (engine-shm-version eng) 2))
+
+(defun engine-tuner-enabled-p (eng)
+  "Return T when the C engine's pre-fader Eurorack tuner tap is enabled."
+  (let ((sap (and eng (engine-client-shm-sap eng))))
+    (and sap (>= (sb-sys:sap-ref-32 sap 4) 2)
+         (not (zerop (sb-sys:sap-ref-32 sap 464))))))
+
+(defun engine-tuner-seq (eng)
+  "Return the monotonic YIN analysis sequence counter from SHM (0 B)."
+  (let ((sap (and eng (engine-client-shm-sap eng))))
+    (if (and sap (>= (sb-sys:sap-ref-32 sap 4) 2))
+        (sb-sys:sap-ref-32 sap 468)
+        0)))
+
+(defun engine-tuner-slot-track (eng slot)
+  "Return the watched track index (0..35, or -1) for tuner SLOT (0..3)."
+  (let ((sap (and eng (engine-client-shm-sap eng))))
+    (if (and sap (>= (sb-sys:sap-ref-32 sap 4) 2) (<= 0 slot (1- +tuner-slots+)))
+        (sb-sys:signed-sap-ref-32 sap (+ 472 (* slot 4)))
+        -1)))
+
+(defun engine-tuner-slot-hz (eng slot)
+  "Read detected fundamental frequency (Hz) for tuner SLOT (0..3) lock-free (0 B)."
+  (let ((sap (and eng (engine-client-shm-sap eng))))
+    (if (and sap (>= (sb-sys:sap-ref-32 sap 4) 2) (<= 0 slot (1- +tuner-slots+)))
+        (sb-sys:sap-ref-single sap (+ 488 (* slot 4)))
+        0.0f0)))
+
+(defun engine-tuner-slot-conf (eng slot)
+  "Read YIN pitch confidence [0..1] for tuner SLOT (0..3) lock-free (0 B)."
+  (let ((sap (and eng (engine-client-shm-sap eng))))
+    (if (and sap (>= (sb-sys:sap-ref-32 sap 4) 2) (<= 0 slot (1- +tuner-slots+)))
+        (sb-sys:sap-ref-single sap (+ 504 (* slot 4)))
+        0.0f0)))
+
+(defun engine-tuner-slot-rms (eng slot)
+  "Read pre-fader input RMS level for tuner SLOT (0..3) lock-free (0 B)."
+  (let ((sap (and eng (engine-client-shm-sap eng))))
+    (if (and sap (>= (sb-sys:sap-ref-32 sap 4) 2) (<= 0 slot (1- +tuner-slots+)))
+        (sb-sys:sap-ref-single sap (+ 520 (* slot 4)))
+        0.0f0)))
+
+(defun engine-tuner-scope-sample (eng idx)
+  "Read focus-slot triggered waveform sample IDX (0..127) lock-free (0 B)."
+  (let ((sap (and eng (engine-client-shm-sap eng))))
+    (if (and sap (>= (sb-sys:sap-ref-32 sap 4) 2) (<= 0 idx (1- +tuner-scope-len+)))
+        (sb-sys:sap-ref-single sap (+ 536 (* idx 4)))
+        0.0f0)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Control Commands (Unix Domain Socket)
 ;;; ---------------------------------------------------------------------------
@@ -489,6 +548,22 @@ For private (non-shared) engines or when :SHUTDOWN T is passed, stops the daemon
   (send-cmd eng "MASTER_DIM ~d" (if dim-p 1 0)))
 (defun engine-set-master-mono (eng mono-p)
   (send-cmd eng "MASTER_MONO ~d" (if mono-p 1 0)))
+
+(defun engine-set-tuner-enabled (eng enabled-p)
+  "Enable or disable the C engine's Studio Eurorack Tuner tap and YIN thread."
+  (send-cmd eng "TUNER_ENABLE ~d" (if enabled-p 1 0)))
+
+(defun engine-set-tuner-tracks (eng t0 t1 t2 t3)
+  "Configure the 4 watched track indices (0..35, -1=off) for the Studio Eurorack Tuner."
+  (send-cmd eng "TUNER_TRACKS ~d ~d ~d ~d" t0 t1 t2 t3))
+
+(defun engine-set-tuner-audition (eng audition-p)
+  "Toggle pre-fader audition monitoring of the focused tuner channel (slot 0)."
+  (send-cmd eng "TUNER_AUDITION ~d" (if audition-p 1 0)))
+
+(defun engine-set-tuner-ref (eng enabled-p hz)
+  "Toggle the clean Studio Tuner reference sine tone at HZ on the master monitor bus."
+  (send-cmd eng "TUNER_REF ~d ~,3f" (if enabled-p 1 0) (coerce hz 'single-float)))
 
 (defun engine-clear-track-clip (eng track) (send-cmd eng "CLEAR_CLIP ~d" track))
 (defun engine-clear-all-clips (eng) (send-cmd eng "CLEAR_ALL_CLIPS"))

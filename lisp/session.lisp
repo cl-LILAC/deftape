@@ -206,6 +206,7 @@
    (selected-track    :initarg :selected-track    :initform 0              :accessor session-selected-track)
    (midi-ctrl         :initarg :midi-ctrl         :initform nil            :accessor session-midi-ctrl)
    (roto-status-text  :initarg :roto-status-text  :initform "ROTO: IDLE"   :accessor session-roto-status-text)
+   (tuner             :initarg :tuner             :initform nil            :accessor %session-tuner-slot)
    (memo-1            :initarg :memo-1            :initform 0              :accessor session-memo-1)
    (memo-2            :initarg :memo-2            :initform 0              :accessor session-memo-2)
    (reel-angle        :initarg :reel-angle        :initform 0.0f0          :accessor session-reel-angle)
@@ -767,6 +768,7 @@
 (defun close-reel (sess)
   "Save reel.lisp and cleanly shut down the native C engine."
   (when sess
+    (ignore-errors (tuner-close sess))
     (ignore-errors (save-reel sess))
     (when (session-engine sess)
       (eng:engine-destroy (session-engine sess))
@@ -873,13 +875,16 @@
                  (> (get-internal-real-time) (session-flash-until sess)))
         (setf (session-flash-track sess) -1
               changed t))
+      (when (and (session-tuner-open-p sess) (poll-tuner sess))
+        (setf changed t))
       changed)))
 
 (defun session-moving-p (sess)
-  "Return T when SESS needs high-rate UI animation (playing, recording, head motion, flashing, or live meters)."
+  "Return T when SESS needs high-rate UI animation (playing, recording, head motion, flashing, live meters, or open tuner)."
   (let ((e (session-engine sess)))
     (and e
-         (or (eng:engine-playing-p e)
+         (or (session-tuner-open-p sess)
+             (eng:engine-playing-p e)
              (eng:engine-recording-p e)
              (let ((he (session-head-engage sess)))
                (and (> he 0.005f0) (< he 0.995f0)))
@@ -1533,3 +1538,326 @@
     (dotimes (i eng:+max-tracks+ n)
       (when (track-state-clipped-p (svref tracks i))
         (incf n)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Studio Eurorack Tuner State, Pitch Math & Zero-Alloc SHM Sync
+;;; ---------------------------------------------------------------------------
+
+(defparameter *tuner-note-names*
+  #("C" "C#" "D" "D#" "E" "F" "F#" "G" "G#" "A" "A#" "B"))
+
+(defclass tuner-state ()
+  ((open-p        :initform nil    :accessor tuner-open-p)
+   (view-mode     :initform :rack  :accessor tuner-view-mode)      ; :rack | :multi | :desk
+   (tracks        :initform (make-array eng:+tuner-slots+ :element-type 'fixnum
+                                        :initial-contents '(0 1 2 3))
+                  :reader tuner-tracks)
+   (focus-slot    :initform 0      :accessor tuner-focus-slot)     ; 0..3
+   (a4-hz         :initform 440.0f0 :accessor tuner-a4-hz)         ; 430..450
+   (tol-cents     :initform 2.0f0  :accessor tuner-tol-cents)      ; 1.0 | 2.0 | 5.0
+   (ref-mode      :initform :abs   :accessor tuner-ref-mode)       ; :abs | :rel (relative to slot 0)
+   (interval-st   :initform 0.0f0  :accessor tuner-interval-st)    ; 0, -12, +7, +12, +0.07 (+7c)
+   (audition-p    :initform nil    :accessor tuner-audition-p)
+   (ref-sine-p    :initform nil    :accessor tuner-ref-sine-p)
+   (auto-follow-p :initform nil    :accessor tuner-auto-follow-p)
+   (last-ref-hz   :initform 440.0f0 :accessor %tuner-last-ref-hz)
+   (last-seq      :initform 0      :accessor %tuner-last-seq)
+   (last-tick     :initform 0      :accessor %tuner-last-tick)
+   (strobe-coarse :initform 0.0f0  :accessor tuner-strobe-coarse)
+   (strobe-fine   :initform 0.0f0  :accessor tuner-strobe-fine)
+   ;; Per-slot live telemetry arrays (0 B steady-state!)
+   (slot-hz       :initform (make-array eng:+tuner-slots+ :element-type 'single-float :initial-element 0.0f0)
+                  :reader %tuner-slot-hz-vec)
+   (slot-conf     :initform (make-array eng:+tuner-slots+ :element-type 'single-float :initial-element 0.0f0)
+                  :reader %tuner-slot-conf-vec)
+   (slot-rms      :initform (make-array eng:+tuner-slots+ :element-type 'single-float :initial-element 0.0f0)
+                  :reader %tuner-slot-rms-vec)
+   (slot-cents    :initform (make-array eng:+tuner-slots+ :element-type 'single-float :initial-element 0.0f0)
+                  :reader %tuner-slot-cents-vec)
+   (slot-midi     :initform (make-array eng:+tuner-slots+ :element-type 'fixnum :initial-element -1)
+                  :reader %tuner-slot-midi-vec)
+   (slot-target   :initform (make-array eng:+tuner-slots+ :element-type 'single-float :initial-element 440.0f0)
+                  :reader %tuner-slot-target-vec)
+   (scope-buf     :initform (make-array eng:+tuner-scope-len+ :element-type 'single-float :initial-element 0.0f0)
+                  :reader tuner-scope-buf))
+  (:documentation "State for DEFTAPE's Studio Eurorack Tuner (dual-band VFD strobe, 4-osc strip, relative/interval tuning)."))
+
+(defun session-tuner (sess)
+  "Return SESS's TUNER-STATE, lazily initializing on live Tier 2 hot-reload."
+  (or (%session-tuner-slot sess)
+      (setf (%session-tuner-slot sess) (make-instance 'tuner-state))))
+
+(defun session-tuner-open-p (sess)
+  "Return T when SESS's Studio Eurorack Tuner is currently open (0 B)."
+  (let ((ts (and sess (%session-tuner-slot sess))))
+    (and ts (tuner-open-p ts))))
+
+(defun tuner-slot-hz (ts slot)
+  "Return the detected frequency in Hz for tuner SLOT (0..3), or 0.0 when unpitched."
+  (aref (%tuner-slot-hz-vec ts) slot))
+(defun tuner-slot-conf (ts slot)
+  "Return the YIN pitch confidence [0..1] for tuner SLOT (0..3)."
+  (aref (%tuner-slot-conf-vec ts) slot))
+(defun tuner-slot-rms (ts slot)
+  "Return the pre-fader input RMS level for tuner SLOT (0..3)."
+  (aref (%tuner-slot-rms-vec ts) slot))
+(defun tuner-slot-cents (ts slot)
+  "Return the signed cents deviation from target pitch for tuner SLOT (0..3)."
+  (aref (%tuner-slot-cents-vec ts) slot))
+(defun tuner-slot-midi (ts slot)
+  "Return the nearest MIDI note number (0..127) for tuner SLOT (0..3), or -1 if unpitched."
+  (aref (%tuner-slot-midi-vec ts) slot))
+(defun tuner-slot-target-hz (ts slot)
+  "Return the target reference frequency in Hz for tuner SLOT (0..3)."
+  (aref (%tuner-slot-target-vec ts) slot))
+
+(defun tuner-slot-locked-p (ts slot)
+  "Return T when SLOT has a pitched signal locked within TUNER-TOL-CENTS."
+  (and (>= (tuner-slot-midi ts slot) 0)
+       (<= (abs (tuner-slot-cents ts slot)) (tuner-tol-cents ts))))
+
+(defun tuner-note-name (midi)
+  "Return ASCII note name + octave string for MIDI note integer (e.g. 60 -> \"C4\"), or \"--\"."
+  (if (and (integerp midi) (<= 0 midi 127))
+      (let* ((pc (mod midi 12))
+             (oct (- (floor midi 12) 1)))
+        (format nil "~a~d" (svref *tuner-note-names* pc) oct))
+      "--"))
+
+(defun tuner-compute-readout (hz a4-hz &key (ref-hz 0.0f0) (interval-st 0.0f0))
+  "Compute (VALUES nearest-midi cents-error target-hz) for HZ given A4-HZ, optional REF-HZ (>0 for relative mode) and INTERVAL-ST."
+  (declare (type single-float hz a4-hz ref-hz interval-st))
+  (if (<= hz 15.0f0)
+      (values -1 0.0f0 a4-hz)
+      (let* ((a4 (max 400.0f0 (min 480.0f0 a4-hz)))
+             (raw-midi (the single-float
+                            (+ 69.0f0 (* 12.0f0 (the single-float (coerce (log (/ (float hz 1.0d0) (float a4 1.0d0)) 2.0d0) 'single-float))))))
+             (nearest (max 0 (min 127 (the fixnum (round raw-midi))))))
+        (if (> ref-hz 15.0f0)
+            (let* ((ref-midi (the single-float
+                                  (+ 69.0f0 (* 12.0f0 (the single-float (coerce (log (/ (float ref-hz 1.0d0) (float a4 1.0d0)) 2.0d0) 'single-float))))))
+                   (target-midi (+ ref-midi interval-st))
+                   (target-hz (the single-float (coerce (* (float a4 1.0d0) (expt 2.0d0 (/ (- target-midi 69.0d0) 12.0d0))) 'single-float)))
+                   (err-c (max -50.0f0 (min 50.0f0 (* 100.0f0 (- raw-midi target-midi))))))
+              (values nearest err-c target-hz))
+            (let* ((frac-int (- interval-st (float (round interval-st) 1.0f0)))
+                   (target-midi (+ (float nearest 1.0f0) frac-int))
+                   (target-hz (the single-float (coerce (* (float a4 1.0d0) (expt 2.0d0 (/ (- target-midi 69.0d0) 12.0d0))) 'single-float)))
+                   (err-c (max -50.0f0 (min 50.0f0 (* 100.0f0 (- raw-midi target-midi))))))
+              (values nearest err-c target-hz))))))
+
+(declaim (inline %tuner-ui->c-slot))
+(defun %tuner-ui->c-slot (focus ui-slot)
+  "Map UI card slot (0..3) to C engine slot (0..3) so C slot 0 always tracks FOCUS (for scope & audition)."
+  (declare (type fixnum focus ui-slot))
+  (cond ((= ui-slot focus) 0)
+        ((< ui-slot focus) (1+ ui-slot))
+        (t ui-slot)))
+
+(defun %push-tuner-tracks-to-engine (sess)
+  (let* ((ts (session-tuner sess))
+         (e (session-engine sess))
+         (f (tuner-focus-slot ts))
+         (tv (tuner-tracks ts)))
+    (when (and e (eng:engine-tuner-supported-p e))
+      (let ((c0 (aref tv f))
+            (c1 -1) (c2 -1) (c3 -1)
+            (k 1))
+        (dotimes (u eng:+tuner-slots+)
+          (unless (= u f)
+            (case k
+              (1 (setf c1 (aref tv u)))
+              (2 (setf c2 (aref tv u)))
+              (3 (setf c3 (aref tv u))))
+            (incf k)))
+        (eng:engine-set-tuner-tracks e c0 c1 c2 c3)))))
+
+(defun %push-tuner-ref-to-engine (sess)
+  (let* ((ts (session-tuner sess))
+         (e (session-engine sess))
+         (f (tuner-focus-slot ts))
+         (thz (tuner-slot-target-hz ts f))
+         (hz (if (and (> thz 20.0f0) (< thz 4000.0f0)) thz (tuner-a4-hz ts))))
+    (when (and e (eng:engine-tuner-supported-p e))
+      (setf (%tuner-last-ref-hz ts) hz)
+      (eng:engine-set-tuner-ref e (tuner-ref-sine-p ts) hz))))
+
+(defun tuner-open (sess &optional (mode nil))
+  "Open the Studio Eurorack Tuner, transparently upgrading deftape-engined if running an older SHM v1 daemon."
+  (let* ((ts (session-tuner sess))
+         (e (session-engine sess)))
+    (when (and e (not (eng:engine-tuner-supported-p e)))
+      (restart-engine sess)
+      (setf e (session-engine sess))
+      (set-toast sess "Upgraded deftape-engined for Studio Tuner!"))
+    (when mode (setf (tuner-view-mode ts) mode))
+    (setf (tuner-open-p ts) t
+          (%tuner-last-tick ts) (get-internal-real-time))
+    ;; Seed slot 0 with currently selected track if it's not already in the 4-slot strip
+    (let* ((sel (max 0 (min (1- eng:+max-tracks+) (session-selected-track sess))))
+           (tv (tuner-tracks ts))
+           (pos (position sel tv)))
+      (if pos
+          (setf (tuner-focus-slot ts) pos)
+          (setf (aref tv 0) sel
+                (tuner-focus-slot ts) 0)))
+    (when (and e (eng:engine-tuner-supported-p e))
+      (%push-tuner-tracks-to-engine sess)
+      (eng:engine-set-tuner-audition e (tuner-audition-p ts))
+      (%push-tuner-ref-to-engine sess)
+      (eng:engine-set-tuner-enabled e t))
+    ts))
+
+(defun tuner-close (sess)
+  "Close the Studio Eurorack Tuner and disable C tap, audition, and reference sine (0% idle cost)."
+  (let ((ts (%session-tuner-slot sess))
+        (e (session-engine sess)))
+    (when ts
+      (setf (tuner-open-p ts) nil
+            (tuner-audition-p ts) nil
+            (tuner-ref-sine-p ts) nil))
+    (when (and e (eng:engine-tuner-supported-p e))
+      (eng:engine-set-tuner-audition e nil)
+      (eng:engine-set-tuner-ref e nil 440.0f0)
+      (eng:engine-set-tuner-enabled e nil))))
+
+(defun tuner-toggle (sess)
+  "Toggle SESS's Studio Eurorack Tuner open/closed."
+  (if (session-tuner-open-p sess)
+      (tuner-close sess)
+      (tuner-open sess)))
+
+(defun tuner-select-slot (sess slot)
+  "Focus Multi-Osc tuner SLOT (0..3) for scope, strobe, and audition."
+  (let ((ts (session-tuner sess)))
+    (when (<= 0 slot (1- eng:+tuner-slots+))
+      (setf (tuner-focus-slot ts) slot)
+      (%push-tuner-tracks-to-engine sess)
+      (%push-tuner-ref-to-engine sess))))
+
+(defun tuner-set-slot-track (sess slot track-idx)
+  "Assign physical track TRACK-IDX (0..35) to tuner SLOT (0..3)."
+  (let ((ts (session-tuner sess)))
+    (when (and (<= 0 slot (1- eng:+tuner-slots+))
+               (<= 0 track-idx (1- eng:+max-tracks+)))
+      (setf (aref (tuner-tracks ts) slot) track-idx)
+      (%push-tuner-tracks-to-engine sess))))
+
+(defun tuner-cycle-slot-track (sess slot &optional (delta 1))
+  "Cycle tuner SLOT (0..3) across tracks (0..35)."
+  (let* ((ts (session-tuner sess))
+         (cur (aref (tuner-tracks ts) slot))
+         (nxt (mod (+ cur delta) eng:+max-tracks+)))
+    (tuner-set-slot-track sess slot nxt)))
+
+(defun tuner-set-audition (sess on-p)
+  "Enable/disable pre-fader audition monitoring for the focused tuner channel."
+  (let ((ts (session-tuner sess))
+        (e (session-engine sess)))
+    (setf (tuner-audition-p ts) (not (null on-p)))
+    (when (and e (eng:engine-tuner-supported-p e) (tuner-open-p ts))
+      (eng:engine-set-tuner-audition e (tuner-audition-p ts)))))
+
+(defun tuner-set-ref-sine (sess on-p)
+  "Enable/disable the clean Studio Tuner reference sine tone."
+  (let ((ts (session-tuner sess)))
+    (setf (tuner-ref-sine-p ts) (not (null on-p)))
+    (%push-tuner-ref-to-engine sess)))
+
+(defun tuner-adjust-a4 (sess delta)
+  "Adjust A4 calibration reference between 430 and 450 Hz."
+  (let ((ts (session-tuner sess)))
+    (setf (tuner-a4-hz ts) (max 430.0f0 (min 450.0f0 (+ (tuner-a4-hz ts) (float delta 1.0f0)))))
+    (%push-tuner-ref-to-engine sess)))
+
+(defun tuner-set-ref-mode (sess mode)
+  "Set tuner reference mode to :ABS (A4) or :REL (relative to slot 0)."
+  (let ((ts (session-tuner sess)))
+    (setf (tuner-ref-mode ts) (if (eq mode :rel) :rel :abs))))
+
+(defun tuner-set-interval (sess st)
+  "Set interval/detune offset in semitones (e.g. 0, -12, 7, 12, 0.07)."
+  (let ((ts (session-tuner sess)))
+    (setf (tuner-interval-st ts) (coerce st 'single-float))))
+
+(defun tuner-set-tol (sess cents)
+  "Set in-tune lock tolerance in cents (1.0, 2.0, or 5.0)."
+  (let ((ts (session-tuner sess)))
+    (setf (tuner-tol-cents ts) (coerce cents 'single-float))))
+
+(defun tuner-set-view-mode (sess mode)
+  "Switch tuner view mode between :RACK, :MULTI, and :DESK."
+  (let ((ts (session-tuner sess)))
+    (when (member mode '(:rack :multi :desk))
+      (setf (tuner-view-mode ts) mode))))
+
+(defun poll-tuner (sess)
+  "Pull lock-free YIN pitch + waveform scope from SHM and advance dual-band strobe phase.
+Only runs while TUNER-OPEN-P is true."
+  (let ((ts (%session-tuner-slot sess))
+        (e (session-engine sess)))
+    (unless (and ts (tuner-open-p ts) e (eng:engine-tuner-supported-p e))
+      (return-from poll-tuner nil))
+    (let* ((now (get-internal-real-time))
+           (prev (%tuner-last-tick ts))
+           (dt (if (plusp prev)
+                   (min 0.05f0 (/ (float (- now prev) 1.0f0)
+                                  (float internal-time-units-per-second 1.0f0)))
+                   0.016f0))
+           (focus (tuner-focus-slot ts))
+           (a4 (tuner-a4-hz ts))
+           (rel-p (eq (tuner-ref-mode ts) :rel))
+           (int-st (tuner-interval-st ts))
+           (hz-v (%tuner-slot-hz-vec ts))
+           (conf-v (%tuner-slot-conf-vec ts))
+           (rms-v (%tuner-slot-rms-vec ts))
+           (cents-v (%tuner-slot-cents-vec ts))
+           (midi-v (%tuner-slot-midi-vec ts))
+           (targ-v (%tuner-slot-target-vec ts))
+           (scope (tuner-scope-buf ts)))
+      (setf (%tuner-last-tick ts) now)
+      ;; 1) Read raw Hz / conf / rms for all 4 slots (mapping focus -> C slot 0)
+      (dotimes (u eng:+tuner-slots+)
+        (let ((cs (%tuner-ui->c-slot focus u)))
+          (setf (aref hz-v u)   (eng:engine-tuner-slot-hz e cs)
+                (aref conf-v u) (eng:engine-tuner-slot-conf e cs)
+                (aref rms-v u)  (eng:engine-tuner-slot-rms e cs))))
+      ;; 2) Compute note / cents / target Hz (slot 0 first so relative mode uses slot 0's live Hz!)
+      (let ((ref0 (aref hz-v 0)))
+        (dotimes (u eng:+tuner-slots+)
+          (multiple-value-bind (m c thz)
+              (tuner-compute-readout (aref hz-v u) a4
+                                     :ref-hz (if (and rel-p (/= u 0)) ref0 0.0f0)
+                                     :interval-st (if (or (not rel-p) (/= u 0)) int-st 0.0f0))
+            (setf (aref midi-v u) m
+                  (aref cents-v u) c
+                  (aref targ-v u) thz))))
+      ;; 3) Copy 128 trigger-aligned focus waveform samples from SHM
+      (dotimes (k eng:+tuner-scope-len+)
+        (setf (aref scope k) (eng:engine-tuner-scope-sample e k)))
+      ;; 4) Optional Auto-Follow Loudest: if focus is silent, snap to loudest live channel!
+      (when (and (tuner-auto-follow-p ts) (< (aref rms-v focus) 0.004f0))
+        (let ((best-tr -1) (best-pk 0.04f0) (tracks (session-tracks sess)))
+          (dotimes (i eng:+max-tracks+)
+            (let ((pk (track-state-peak (svref tracks i))))
+              (when (> pk best-pk)
+                (setf best-pk pk best-tr i))))
+          (when (>= best-tr 0)
+            (let ((pos (position best-tr (tuner-tracks ts))))
+              (if pos
+                  (unless (= pos focus) (tuner-select-slot sess pos))
+                  (tuner-set-slot-track sess focus best-tr))))))
+      ;; 5) Keep reference sine locked to focused target note when REF SINE is enabled
+      (when (and (tuner-ref-sine-p ts) (>= (aref midi-v focus) 0))
+        (let ((thz (aref targ-v focus)))
+          (when (> (abs (- thz (%tuner-last-ref-hz ts))) 0.25f0)
+            (%push-tuner-ref-to-engine sess))))
+      ;; 6) Advance dual-band VFD strobe phase (dead still within +/- 0.20c!)
+      (let* ((fc (if (>= (aref midi-v focus) 0) (aref cents-v focus) 0.0f0))
+             (eff (if (< (abs fc) 0.20f0) 0.0f0 fc))
+             (p1 (+ (tuner-strobe-coarse ts) (* eff dt 0.11f0)))
+             (p2 (+ (tuner-strobe-fine ts)   (* eff dt 0.28f0))))
+        (setf (tuner-strobe-coarse ts) (- p1 (float (floor p1) 1.0f0))
+              (tuner-strobe-fine ts)   (- p2 (float (floor p2) 1.0f0))))
+      (setf (%tuner-last-seq ts) (eng:engine-tuner-seq e))
+      t)))

@@ -9,6 +9,8 @@ extern "C" {
 
 #define DEFTAPE_MAX_TRACKS      36
 #define DEFTAPE_MAX_AUX_BUSES   8
+#define DEFTAPE_TUNER_SLOTS     4
+#define DEFTAPE_TUNER_SCOPE_N   128
 #define DEFTAPE_SAMPLE_RATE     48000
 #define DEFTAPE_MAX_PW_SOURCES  128
 #define DEFTAPE_MAX_PW_SINKS    32
@@ -77,6 +79,20 @@ float deftape_get_aux_peak_r(deftape_engine_t *eng, int bus);
 void deftape_set_master_gain(deftape_engine_t *eng, float gain);
 void deftape_set_master_dim(deftape_engine_t *eng, int dim);
 void deftape_set_master_mono(deftape_engine_t *eng, int mono);
+
+/* Eurorack Studio Tuner (lock-free RT tap + off-RT YIN pitch detector + ref sine) */
+void deftape_set_tuner_enabled(deftape_engine_t *eng, int enabled);
+int deftape_get_tuner_enabled(deftape_engine_t *eng);
+void deftape_set_tuner_tracks(deftape_engine_t *eng, int t0, int t1, int t2, int t3);
+int deftape_get_tuner_track(deftape_engine_t *eng, int slot);
+void deftape_set_tuner_audition(deftape_engine_t *eng, int audition);
+void deftape_set_tuner_ref(deftape_engine_t *eng, int enabled, float hz);
+uint32_t deftape_get_tuner_seq(deftape_engine_t *eng);
+float deftape_get_tuner_hz(deftape_engine_t *eng, int slot);
+float deftape_get_tuner_conf(deftape_engine_t *eng, int slot);
+float deftape_get_tuner_rms(deftape_engine_t *eng, int slot);
+void deftape_get_tuner_scope(deftape_engine_t *eng, float *out_samples, int count);
+void deftape_test_analyze_tuner(deftape_engine_t *eng);
 
 /* Telemetry (lock-free atomic reads, zero allocation) */
 float deftape_get_track_peak(deftape_engine_t *eng, int track);

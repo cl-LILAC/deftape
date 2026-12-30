@@ -65,6 +65,17 @@ static void publish_shm(deftape_engine_t *eng, deftape_shm_t *shm) {
         shm->aux_peak_l[b] = deftape_get_aux_peak_l(eng, b);
         shm->aux_peak_r[b] = deftape_get_aux_peak_r(eng, b);
     }
+    shm->tuner_enabled = (uint32_t)(deftape_get_tuner_enabled(eng) ? 1 : 0);
+    shm->tuner_seq     = deftape_get_tuner_seq(eng);
+    for (int s = 0; s < DEFTAPE_TUNER_SLOTS; s++) {
+        shm->tuner_tracks[s] = (int32_t)deftape_get_tuner_track(eng, s);
+        shm->tuner_hz[s]     = deftape_get_tuner_hz(eng, s);
+        shm->tuner_conf[s]   = deftape_get_tuner_conf(eng, s);
+        shm->tuner_rms[s]    = deftape_get_tuner_rms(eng, s);
+    }
+    if (shm->tuner_enabled) {
+        deftape_get_tuner_scope(eng, shm->tuner_scope, DEFTAPE_TUNER_SCOPE_N);
+    }
     __sync_synchronize();
 }
 
@@ -169,6 +180,25 @@ static void handle_command(deftape_engine_t *eng, deftape_shm_t *shm, int cfd, c
         send_line(cfd, "OK");
     } else if (sscanf(line, "MASTER_MONO %d", &ival) == 1) {
         deftape_set_master_mono(eng, ival);
+        send_line(cfd, "OK");
+    } else if (sscanf(line, "TUNER_ENABLE %d", &ival) == 1) {
+        deftape_set_tuner_enabled(eng, ival);
+        publish_shm(eng, shm);
+        send_line(cfd, "OK");
+    } else if (strncmp(line, "TUNER_TRACKS ", 13) == 0) {
+        int t0 = -1, t1 = -1, t2 = -1, t3 = -1;
+        if (sscanf(line + 13, "%d %d %d %d", &t0, &t1, &t2, &t3) == 4) {
+            deftape_set_tuner_tracks(eng, t0, t1, t2, t3);
+            publish_shm(eng, shm);
+            send_line(cfd, "OK");
+        } else {
+            send_line(cfd, "ERR tuner_tracks");
+        }
+    } else if (sscanf(line, "TUNER_AUDITION %d", &ival) == 1) {
+        deftape_set_tuner_audition(eng, ival);
+        send_line(cfd, "OK");
+    } else if (sscanf(line, "TUNER_REF %d %f", &ival, &fval) == 2) {
+        deftape_set_tuner_ref(eng, ival, fval);
         send_line(cfd, "OK");
     } else if (sscanf(line, "CLEAR_CLIP %d", &track) == 1) {
         deftape_clear_track_clip(eng, track);

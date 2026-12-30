@@ -28,7 +28,7 @@
  */
 
 #define DEFTAPE_SHM_MAGIC   0x44545031u
-#define DEFTAPE_SHM_VERSION 1u
+#define DEFTAPE_SHM_VERSION 2u
 #define DEFTAPE_SHM_SIZE    4096u
 
 #define DEFTAPE_FLAG_PW_CONNECTED (1u << 0)
@@ -55,6 +55,15 @@ typedef struct {
     uint8_t  track_clipped[DEFTAPE_MAX_TRACKS];
     float    aux_peak_l[DEFTAPE_MAX_AUX_BUSES];
     float    aux_peak_r[DEFTAPE_MAX_AUX_BUSES];
+    /* v2 Studio Eurorack Tuner block (offset 464..1048, fits cleanly in 4096B page) */
+    uint32_t tuner_pad;
+    uint32_t tuner_enabled;
+    uint32_t tuner_seq;
+    int32_t  tuner_tracks[DEFTAPE_TUNER_SLOTS];
+    float    tuner_hz[DEFTAPE_TUNER_SLOTS];
+    float    tuner_conf[DEFTAPE_TUNER_SLOTS];
+    float    tuner_rms[DEFTAPE_TUNER_SLOTS];
+    float    tuner_scope[DEFTAPE_TUNER_SCOPE_N];
 } deftape_shm_t;
 
 _Static_assert(sizeof(deftape_shm_t) <= DEFTAPE_SHM_SIZE, "deftape_shm_t exceeds 4096 bytes");
@@ -66,5 +75,12 @@ _Static_assert(__builtin_offsetof(deftape_shm_t, track_rms) == 216, "offset mism
 _Static_assert(__builtin_offsetof(deftape_shm_t, track_clipped) == 360, "offset mismatch");
 _Static_assert(__builtin_offsetof(deftape_shm_t, aux_peak_l) == 396, "offset mismatch");
 _Static_assert(__builtin_offsetof(deftape_shm_t, aux_peak_r) == 428, "offset mismatch");
+_Static_assert(__builtin_offsetof(deftape_shm_t, tuner_enabled) == 464, "offset mismatch");
+_Static_assert(__builtin_offsetof(deftape_shm_t, tuner_seq) == 468, "offset mismatch");
+_Static_assert(__builtin_offsetof(deftape_shm_t, tuner_tracks) == 472, "offset mismatch");
+_Static_assert(__builtin_offsetof(deftape_shm_t, tuner_hz) == 488, "offset mismatch");
+_Static_assert(__builtin_offsetof(deftape_shm_t, tuner_conf) == 504, "offset mismatch");
+_Static_assert(__builtin_offsetof(deftape_shm_t, tuner_rms) == 520, "offset mismatch");
+_Static_assert(__builtin_offsetof(deftape_shm_t, tuner_scope) == 536, "offset mismatch");
 
 #endif /* DEFTAPE_SHM_H */

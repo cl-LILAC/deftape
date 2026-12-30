@@ -231,8 +231,90 @@ static void test_live_pipewire_smoke(void) {
     deftape_destroy(eng);
 }
 
+static void test_tuner_yin_pitch_detector(void) {
+    deftape_engine_t *eng = deftape_create(0);
+    assert(eng != NULL);
+    deftape_set_tuner_tracks(eng, 0, 1, 2, 3);
+    deftape_set_tuner_enabled(eng, 1);
+
+    /* Pump 4096 frames of 4 distinct modular waveforms across 4 channels:
+     * ch0: 261.6256 Hz (C4) sawtooth
+     * ch1: 391.9954 Hz (G4) 30% PWM pulse
+     * ch2: 65.4064 Hz (C2) sub sine
+     * ch3: 440.0000 Hz (A4) wavefolded sine */
+    const uint32_t blk = 256;
+    float c0[256], c1[256], c2[256], c3[256], ol[256], or_[256];
+    const float *in_ptrs[DEFTAPE_MAX_TRACKS];
+    memset(in_ptrs, 0, sizeof(in_ptrs));
+    in_ptrs[0] = c0; in_ptrs[1] = c1; in_ptrs[2] = c2; in_ptrs[3] = c3;
+
+    uint64_t pos = 0;
+    for (int b = 0; b < 16; b++) {
+        for (uint32_t k = 0; k < blk; k++) {
+            double t = (double)(pos + k) / 48000.0;
+            double p0 = fmod(t * 261.6256, 1.0);
+            c0[k] = (float)(0.6 * (2.0 * p0 - 1.0));              /* Sawtooth C4 */
+            double p1 = fmod(t * 391.9954, 1.0);
+            c1[k] = (p1 < 0.30) ? 0.55f : -0.55f;                 /* 30% PWM G4 */
+            c2[k] = 0.50f * sinf((float)(6.2831853 * 65.4064 * t)); /* Sub C2 */
+            float s3 = 2.2f * sinf((float)(6.2831853 * 440.0 * t));
+            c3[k] = 0.45f * sinf(s3 * 1.6f);                      /* Wavefolder A4 */
+        }
+        deftape_test_process_block(eng, in_ptrs, ol, or_, blk);
+        pos += blk;
+    }
+
+    deftape_test_analyze_tuner(eng);
+    float hz0 = deftape_get_tuner_hz(eng, 0);
+    float hz1 = deftape_get_tuner_hz(eng, 1);
+    float hz2 = deftape_get_tuner_hz(eng, 2);
+    float hz3 = deftape_get_tuner_hz(eng, 3);
+    float err0 = fabsf(1200.0f * log2f(hz0 / 261.6256f));
+    float err1 = fabsf(1200.0f * log2f(hz1 / 391.9954f));
+    float err2 = fabsf(1200.0f * log2f(hz2 / 65.4064f));
+    float err3 = fabsf(1200.0f * log2f(hz3 / 440.0000f));
+    printf("[PASS] YIN tuner: Saw C4=%.2fHz (%.2fc) | PWM G4=%.2fHz (%.2fc) | Sub C2=%.2fHz (%.2fc) | Fold A4=%.2fHz (%.2fc)\n",
+           hz0, err0, hz1, err1, hz2, err2, hz3, err3);
+    assert(err0 < 1.0f && err1 < 1.0f && err2 < 1.5f && err3 < 1.0f);
+    assert(deftape_get_tuner_conf(eng, 0) > 0.85f);
+
+    /* Verify triggered waveform scope is non-empty */
+    float sc[DEFTAPE_TUNER_SCOPE_N];
+    deftape_get_tuner_scope(eng, sc, DEFTAPE_TUNER_SCOPE_N);
+    float sc_max = 0.0f;
+    for (int k = 0; k < DEFTAPE_TUNER_SCOPE_N; k++) {
+        if (fabsf(sc[k]) > sc_max) sc_max = fabsf(sc[k]);
+    }
+    assert(sc_max > 0.5f);
+
+    /* Verify silent pre-fader tap keeps main out silent when audition=0, audible when audition=1 or ref=1 */
+    float max_silent = 0.0f;
+    deftape_test_process_block(eng, in_ptrs, ol, or_, blk);
+    for (uint32_t k = 0; k < blk; k++) if (fabsf(ol[k]) > max_silent) max_silent = fabsf(ol[k]);
+    assert(max_silent < 0.001f);
+
+    deftape_set_tuner_audition(eng, 1);
+    float max_aud = 0.0f;
+    deftape_test_process_block(eng, in_ptrs, ol, or_, blk);
+    for (uint32_t k = 0; k < blk; k++) if (fabsf(ol[k]) > max_aud) max_aud = fabsf(ol[k]);
+    assert(max_aud > 0.10f);
+    deftape_set_tuner_audition(eng, 0);
+
+    deftape_set_tuner_ref(eng, 1, 440.0f);
+    float max_ref = 0.0f;
+    const float *null_ptrs[DEFTAPE_MAX_TRACKS];
+    memset(null_ptrs, 0, sizeof(null_ptrs));
+    deftape_test_process_block(eng, null_ptrs, ol, or_, blk);
+    for (uint32_t k = 0; k < blk; k++) if (fabsf(ol[k]) > max_ref) max_ref = fabsf(ol[k]);
+    assert(max_ref > 0.05f);
+
+    deftape_set_tuner_enabled(eng, 0);
+    deftape_destroy(eng);
+}
+
 int main(int argc, char **argv) {
     test_offline_record_playback();
+    test_tuner_yin_pitch_detector();
     if (argc > 1 && strcmp(argv[1], "--live") == 0) {
         test_live_pipewire_smoke();
     }

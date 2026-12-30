@@ -1389,6 +1389,430 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                            :role :ui :px 9 :motif-p motif-p)))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Studio Eurorack Tuner Overlay (Rack Overlay, Multi-Osc Strip, Big Desk)
+;;; ---------------------------------------------------------------------------
+
+(defun tuner-state-color (has-pitch locked-p cents)
+  "Return high-contrast VFD color for current pitch state."
+  (cond
+    ((not has-pitch) +slate-muted+)
+    (locked-p +accent-green+)
+    ((>= (abs cents) 15.0f0) +accent-red+)
+    ((minusp cents) +accent-amber+)
+    (t +accent-cyan+)))
+
+(defun tuner-state-dim-color (has-pitch locked-p cents)
+  (cond
+    ((not has-pitch) #x1A222CFF)
+    (locked-p #x165232FF)
+    ((>= (abs cents) 15.0f0) #x5A1C20FF)
+    ((minusp cents) #x5C3D14FF)
+    (t #x154A60FF)))
+
+(defun paint-tuner-strobe (c x y w h ts has-pitch locked-p cents)
+  "Draw Peterson-style dual-band animated VFD strobe + bottom precision cents scale & needle."
+  (let* ((col (tuner-state-color has-pitch locked-p cents))
+         (dim (tuner-state-dim-color has-pitch locked-p cents))
+         (tol (s:tuner-tol-cents ts))
+         (cx (+ x (floor w 2)))
+         (lock-px (max 3 (round (* (/ tol 50.0f0) (* 0.48f0 (float w 1.0f0)))))))
+    (canvas-fill-rect c x y w h #x03070BFF)
+    ;; Center in-tune lock zone
+    (canvas-fill-rect c (- cx lock-px) (+ y 1) (* lock-px 2) (- h 2)
+                      (if locked-p #x113A24FF #x0A1C1EFF))
+    (let* ((b1-y (+ y 6))
+           (b1-h (max 12 (floor (* h 34) 100)))
+           (b2-y (+ b1-y b1-h 6))
+           (b2-h (max 10 (floor (* h 30) 100)))
+           (b3-y (+ b2-y b2-h 7))
+           (b3-h (max 10 (- (+ y h -5) b3-y))))
+      ;; Band 1 (Coarse 12-seg strobe)
+      (let* ((segs1 12)
+             (sw1 (/ (float w 1.0f0) (float segs1 1.0f0)))
+             (off1 (s:tuner-strobe-coarse ts))
+             (bar-w1 (max 4 (round (* sw1 0.52f0)))))
+        (loop for i from -1 to (1+ segs1) do
+          (let* ((bx (+ x (round (* (+ (float i 1.0f0) off1) sw1))))
+                 (x0 (max (+ x 2) bx))
+                 (x1 (min (+ x w -2) (+ bx bar-w1))))
+            (when (> x1 x0)
+              (canvas-fill-rect c x0 b1-y (- x1 x0) b1-h dim)
+              (canvas-fill-rect c x0 b1-y (- x1 x0) (min 4 b1-h) col)))))
+      ;; Band 2 (Fine 24-seg strobe)
+      (let* ((segs2 24)
+             (sw2 (/ (float w 1.0f0) (float segs2 1.0f0)))
+             (off2 (s:tuner-strobe-fine ts))
+             (bar-w2 (max 3 (round (* sw2 0.44f0)))))
+        (loop for i from -1 to (1+ segs2) do
+          (let* ((bx (+ x (round (* (+ (float i 1.0f0) off2) sw2))))
+                 (x0 (max (+ x 2) bx))
+                 (x1 (min (+ x w -2) (+ bx bar-w2))))
+            (when (> x1 x0)
+              (canvas-fill-rect c x0 b2-y (- x1 x0) b2-h col)))))
+      ;; Band 3 (Precision cents scale + deviation bar + needle)
+      (canvas-fill-rect c (+ x 2) b3-y (- w 4) b3-h #x0B141BFF)
+      (loop for tick from -45 to 45 by 5 do
+        (let ((tx (+ cx (round (* (/ (float tick 1.0f0) 50.0f0) (* 0.48f0 (float w 1.0f0))))))
+              (th (cond ((zerop tick) b3-h)
+                        ((zerop (mod tick 10)) (max 4 (floor (* b3-h 7) 10)))
+                        (t (max 3 (floor (* b3-h 4) 10))))))
+          (canvas-fill-rect c tx b3-y 1 th
+                            (cond ((zerop tick) +accent-green+)
+                                  ((zerop (mod tick 10)) #x44626EFF)
+                                  (t #x243640FF)))))
+      (when has-pitch
+        (let* ((clamped (max -50.0f0 (min 50.0f0 cents)))
+               (nx (+ cx (round (* (/ clamped 50.0f0) (* 0.48f0 (float w 1.0f0))))))
+               (bx0 (min cx nx))
+               (bw (max 2 (abs (- nx cx)))))
+          (canvas-fill-rect c bx0 (+ b3-y 3) bw (max 2 (- b3-h 6)) col)
+          (canvas-fill-rect c (- nx 1) (+ y 2) 3 (- h 4) +white+))))
+    ;; Center hairline & lock frame
+    (canvas-fill-rect c cx (+ y 1) 1 (- h 2) (if locked-p +accent-green+ #x88A8B8AA))
+    (canvas-stroke-rect c x y w h (if locked-p 2 1) (if locked-p +accent-green+ #x203640FF))))
+
+(defun paint-tuner-scope (c x y w h ts has-pitch)
+  "Draw live 128-sample triggered oscilloscope trace of the focused oscillator."
+  (let* ((scope (s:tuner-scope-buf ts))
+         (cy (+ y (floor h 2)))
+         (amp (max 6.0f0 (* 0.40f0 (float h 1.0f0)))))
+    (canvas-fill-rect c x y w h #x03070BFF)
+    ;; Graticule
+    (canvas-fill-rect c (+ x 1) cy (- w 2) 1 #x162932FF)
+    (canvas-fill-rect c (+ x (floor w 2)) (+ y 1) 1 (- h 2) #x162932FF)
+    (when has-pitch
+      (let ((prev-py cy))
+        (dotimes (k eng:+tuner-scope-len+)
+          (let* ((sx (+ x 2 (floor (* k (- w 4)) (max 1 (1- eng:+tuner-scope-len+)))))
+                 (sv (max -1.0f0 (min 1.0f0 (aref scope k))))
+                 (py (max (+ y 2) (min (+ y h -3) (- cy (round (* sv amp)))))))
+            (if (zerop k)
+                (canvas-fill-rect c sx py 2 2 +vfd-cyan+)
+                (let ((y0 (min prev-py py))
+                      (y1 (max prev-py py)))
+                  (canvas-fill-rect c sx y0 2 (max 2 (1+ (- y1 y0))) +vfd-cyan+)))
+            (setf prev-py py)))))
+    (canvas-stroke-rect c x y w h 1 #x203640FF)))
+
+(defun paint-tuner-multi-cards (v c x y w h reel ts motif-p)
+  "Draw 4 live simultaneous Multi-Oscillator tuner cards (click any card to focus)."
+  (let* ((gap 8)
+         (cw (floor (- w (* gap 3)) 4))
+         (focus (s:tuner-focus-slot ts))
+         (tracks (s:session-tracks reel))
+         (tv (s:tuner-tracks ts)))
+    (dotimes (slot eng:+tuner-slots+)
+      (let* ((cx (+ x (* slot (+ cw gap))))
+             (ti (aref tv slot))
+             (tr (and (<= 0 ti (1- eng:+max-tracks+)) (svref tracks ti)))
+             (midi (s:tuner-slot-midi ts slot))
+             (has-p (>= midi 0))
+             (cents (s:tuner-slot-cents ts slot))
+             (hz (s:tuner-slot-hz ts slot))
+             (locked (s:tuner-slot-locked-p ts slot))
+             (sel-p (= slot focus))
+             (col (tuner-state-color has-p locked cents))
+             (pip-col (cond ((not has-p) :off)
+                            (locked :green)
+                            ((>= (abs cents) 15.0f0) :red)
+                            ((minusp cents) :amber)
+                            (t :cyan))))
+        (canvas-fill-rect c cx y cw h +slate-vfd-well+)
+        (canvas-stroke-rect c cx y cw h (if sel-p 2 1)
+                            (cond (sel-p +vfd-cyan+)
+                                  (locked +accent-green+)
+                                  (t #x263848FF)))
+        ;; Card click-to-focus hit (pushed before mini < / > buttons so buttons take priority)
+        (push-hit v cx y cw h :tuner-select-slot slot 0)
+        ;; Header: CH XX Name + < > cycle buttons + lock pip
+        (let ((hdr (if tr (format nil "CH~2,'0d ~a" (1+ ti) (s:track-state-name tr)) "OFF")))
+          (draw-clipped-text c hdr (+ cx 8) (+ y 6) (- cw 56) (if sel-p +vfd-cyan+ +slate-dim+)
+                             :role :ui-bold :px 10 :motif-p motif-p))
+        (paint-hw-btn v c (+ cx cw -46) (+ y 4) 15 15 "<" nil +slate-ink+ +slate-hi+ +slate-lo+
+                      #x18212BFF :tuner-cycle-slot slot -1 :role :ui-bold :px 9 :motif-p motif-p)
+        (paint-hw-btn v c (+ cx cw -29) (+ y 4) 15 15 ">" nil +slate-ink+ +slate-hi+ +slate-lo+
+                      #x18212BFF :tuner-cycle-slot slot 1 :role :ui-bold :px 9 :motif-p motif-p)
+        (canvas-blit-rgba c (spr:led-pip-sprite (view-atlas v) pip-col)
+                          spr:+pip-size+ spr:+pip-size+ (+ cx cw -12) (+ y 7) 8 8 :linear-p t)
+        ;; Note + Cents
+        (let ((note-str (if has-p (s:tuner-note-name midi) "--"))
+              (cents-str (if has-p (format nil "~,1@fc" cents) "---")))
+          (ui-txt c note-str (+ cx 9) (+ y 24) col :role :ui-bold :px 22 :motif-p motif-p)
+          (let ((ctw (ui-txt-w c cents-str :role :ui-bold :px 13 :motif-p motif-p)))
+            (ui-txt c cents-str (+ cx cw -9 (- ctw)) (+ y 31) col :role :ui-bold :px 13 :motif-p motif-p)))
+        ;; Mini center-zero bar
+        (let* ((bx (+ cx 8))
+               (by (+ y 53))
+               (bw (- cw 16))
+               (bh 10)
+               (mid (+ bx (floor bw 2))))
+          (canvas-fill-rect c bx by bw bh #x0C151DFF)
+          (canvas-stroke-rect c bx by bw bh 1 #x20323FFF)
+          (canvas-fill-rect c mid by 2 bh #x38D982AA)
+          (when has-p
+            (let ((px (+ mid (round (* (/ (max -50.0f0 (min 50.0f0 cents)) 50.0f0)
+                                       (* 0.46f0 (float bw 1.0f0)))))))
+              (canvas-fill-rect c (- px 4) (+ by 1) 8 (- bh 2) col))))
+        ;; Footer: Hz + Role tag
+        (let ((hz-str (if has-p (format nil "~,1f Hz" hz) "No signal"))
+              (tag (cond ((and (eq (s:tuner-ref-mode ts) :rel) (zerop slot)) "REF")
+                         (sel-p "FOCUS")
+                         (locked "LOCK")
+                         (t ""))))
+          (ui-txt c hz-str (+ cx 8) (+ y h -17) +slate-dim+ :role :ui :px 10 :motif-p motif-p)
+          (when (plusp (length tag))
+            (let ((tw (ui-txt-w c tag :role :ui-bold :px 9 :motif-p motif-p)))
+              (ui-txt c tag (+ cx cw -8 (- tw)) (+ y h -16)
+                      (if sel-p +vfd-cyan+ +accent-green+) :role :ui-bold :px 9 :motif-p motif-p))))))))
+
+(defun paint-tuner-overlay (v c x y w h reel motif-p ramp)
+  "Draw DEFTAPE's floating Studio Eurorack Tuner (Rack Overlay, Multi-Osc Strip, or Big Desk mode)."
+  (when (s:session-tuner-open-p reel)
+    (let* ((ts (s:session-tuner reel))
+           (mode (s:tuner-view-mode ts))
+           (focus (s:tuner-focus-slot ts))
+           (ti (aref (s:tuner-tracks ts) focus))
+           (tr (and (<= 0 ti (1- eng:+max-tracks+)) (svref (s:session-tracks reel) ti)))
+           (midi (s:tuner-slot-midi ts focus))
+           (has-p (>= midi 0))
+           (cents (s:tuner-slot-cents ts focus))
+           (hz (s:tuner-slot-hz ts focus))
+           (thz (s:tuner-slot-target-hz ts focus))
+           (conf (s:tuner-slot-conf ts focus))
+           (rms (s:tuner-slot-rms ts focus))
+           (locked (s:tuner-slot-locked-p ts focus))
+           (col (tuner-state-color has-p locked cents))
+           (bg (if motif-p (bevel-ramp-base ramp) +slate-panel+))
+           (hi (if motif-p (bevel-ramp-hi ramp) +slate-hi+))
+           (lo (if motif-p (bevel-ramp-lo ramp) +slate-lo+))
+           (ink (if motif-p #x1B222CFF +slate-ink+))
+           (dim (if motif-p #x4D5868FF +slate-dim+))
+           (btn-base (if motif-p (bevel-ramp-sel ramp) #x252D38FF))
+           (ow (case mode
+                 (:desk  (max 760 (- w 24)))
+                 (:multi (min 1040 (max 760 (- w 32))))
+                 (otherwise (min 960 (max 720 (- w 44))))))
+           (oh (case mode
+                 (:desk  (max 420 (- h 36)))
+                 (:multi (min 454 (max 390 (- h 44))))
+                 (otherwise (min 338 (max 296 (- h 64))))))
+           (ox (+ x (floor (- w ow) 2)))
+           (oy (+ y (floor (- h oh) 2))))
+      ;; Translucent backdrop (click outside closes)
+      (canvas-fill-rect c x y w h #x05080DC8)
+      (push-hit v x y w h :tuner-close 0 0)
+      (canvas-fill-drop-shadow c ox oy ow oh :offset-x 0 :offset-y 8 :spread 10 :alpha 180)
+      (canvas-fill-machined-bevel c ox oy ow oh bg hi lo :bevel 2 :hairline-p t :sheen-p nil)
+      (when (and (eq mode :desk) locked)
+        (canvas-stroke-rect c ox oy ow oh 2 +accent-green+))
+      ;; Catch-all noop inside panel so clicks never bleed through
+      (push-hit v ox oy ow oh :tuner-noop 0 0)
+
+      ;; Header bar
+      (let* ((hy (+ oy 10))
+             (hx (+ ox 12))
+             (ch-title (if tr
+                           (format nil "CH ~2,'0d - ~a" (1+ ti) (s:track-state-name tr))
+                           "NO CHANNEL"))
+             (tap-sub (if (s:tuner-audition-p ts)
+                          "AUDITION MONITOR ON"
+                          "SILENT PRE-FADER TAP")))
+        (canvas-fill-rect c hx hy 68 20 +vfd-cyan+)
+        (ui-txt c "TUNER" (+ hx 11) (+ hy 4) +black+ :role :ui-bold :px 11 :motif-p motif-p)
+        (draw-clipped-text c ch-title (+ hx 78) (+ hy 2) 230 ink :role :ui-bold :px 13 :motif-p motif-p)
+        (draw-clipped-text c tap-sub (+ hx 78) (+ hy 16) 220 dim :role :ui :px 9 :motif-p motif-p)
+
+        ;; Right header buttons: RACK | MULTI | BIG DESK | AUDITION | REF SINE | AUTO | CLOSE
+        (let ((rx (+ ox ow -12)))
+          (flet ((hbtn (lbl act-col kind a1 &optional led)
+                   (let ((bw (+ (if led 22 14) (ui-txt-w c lbl :role :ui-bold :px 10 :motif-p motif-p))))
+                     (decf rx bw)
+                     (paint-hw-btn v c rx hy bw 20 lbl act-col ink hi lo btn-base kind a1 0
+                                   :role :ui-bold :px 10 :led-color led :motif-p motif-p)
+                     (decf rx 4))))
+            (hbtn "CLOSE" nil :tuner-close 0)
+            (hbtn "AUTO" (when (s:tuner-auto-follow-p ts) +accent-green+) :tuner-toggle-auto 0)
+            (hbtn "REF SINE" (when (s:tuner-ref-sine-p ts) +accent-amber+) :tuner-toggle-ref 0
+                  (if (s:tuner-ref-sine-p ts) :amber :off))
+            (hbtn "AUDITION" (when (s:tuner-audition-p ts) +accent-cyan+) :tuner-toggle-audition 0
+                  (if (s:tuner-audition-p ts) :cyan :off))
+            (decf rx 6)
+            (hbtn "BIG DESK" (when (eq mode :desk) +vfd-cyan+) :tuner-mode 2)
+            (hbtn "MULTI" (when (eq mode :multi) +vfd-cyan+) :tuner-mode 1)
+            (hbtn "RACK" (when (eq mode :rack) +vfd-cyan+) :tuner-mode 0))))
+
+      (canvas-draw-groove c (+ ox 10) (+ oy 36) (- ow 20) :hi-rgba hi :lo-rgba lo)
+
+      ;; Main Body
+      (let* ((bx (+ ox 12))
+             (bw (- ow 24))
+             (by (+ oy 44))
+             (note-str (if has-p (s:tuner-note-name midi) "--"))
+             (cents-str (if has-p (format nil "~,1@f c" cents) "--.- c"))
+             (hz-str (if has-p (format nil "~,2f Hz" hz) "Waiting for signal..."))
+             (dir-str (cond ((not has-p) "NO SIGNAL - PLAY OR TURN UP VCO")
+                            (locked "* LOCKED IN TUNE *")
+                            ((minusp cents) "< FLAT - TURN COARSE/FINE UP")
+                            (t "SHARP - TURN COARSE/FINE DOWN >")))
+             (ref-str (if (eq (s:tuner-ref-mode ts) :rel)
+                          (format nil "REL CH~2,'0d (~,1@fst)" (1+ (aref (s:tuner-tracks ts) 0)) (s:tuner-interval-st ts))
+                          (format nil "CHROMATIC (A4=~d Hz)" (round (s:tuner-a4-hz ts))))))
+
+        (if (eq mode :desk)
+            ;; === BIG DESK / DISTANCE VIEW ===
+            (let* ((cards-h 84)
+                   (ctrl-h 32)
+                   (vfd-h (max 210 (- oh 56 cards-h ctrl-h 14))))
+              (canvas-fill-rect c bx by bw vfd-h +slate-vfd-well+)
+              (canvas-stroke-rect c bx by bw vfd-h (if locked 2 1) (if locked +accent-green+ #x263945FF))
+              ;; Top giant Note + Cents + Direction
+              (let* ((top-h (max 105 (floor (* vfd-h 46) 100)))
+                     (nw (ui-txt-w c note-str :role :ui-bold :px 76 :motif-p motif-p))
+                     (nx (+ bx (max 28 (- (floor bw 2) nw 24))))
+                     (ny (+ by (max 8 (floor (- top-h 76) 2))))
+                     (sx (+ bx (floor bw 2) 12)))
+                (ui-txt c note-str nx ny col :role :ui-bold :px 76 :motif-p motif-p)
+                (ui-txt c cents-str sx (+ ny 6) col :role :ui-bold :px 34 :motif-p motif-p)
+                (ui-txt c (if has-p (format nil "~,2f Hz  |  Target ~,2f Hz" hz thz) hz-str)
+                        sx (+ ny 46) #x8EC5BBFF :role :ui :px 14 :motif-p motif-p)
+                (let* ((dw (+ 18 (ui-txt-w c dir-str :role :ui-bold :px 12 :motif-p motif-p))))
+                  (canvas-fill-rect c sx (+ ny 68) dw 22 (if locked +accent-green+ #x111A22FF))
+                  (canvas-stroke-rect c sx (+ ny 68) dw 22 1 col)
+                  (ui-txt c dir-str (+ sx 9) (+ ny 73) (if locked +black+ col)
+                          :role :ui-bold :px 12 :motif-p motif-p))
+                ;; Full-width giant dual-band strobe
+                (let ((st-y (+ by top-h 6))
+                      (st-h (max 84 (- vfd-h top-h 28))))
+                  (paint-tuner-strobe c (+ bx 14) st-y (- bw 28) st-h ts has-p locked cents)
+                  (ui-txt c "-50c" (+ bx 14) (+ st-y st-h 4) #x5B7C7FFF :role :ui :px 10 :motif-p motif-p)
+                  (let ((zw (ui-txt-w c "0.0c IN TUNE" :role :ui-bold :px 10 :motif-p motif-p)))
+                    (ui-txt c "0.0c IN TUNE" (+ bx (floor (- bw zw) 2)) (+ st-y st-h 4)
+                            +accent-green+ :role :ui-bold :px 10 :motif-p motif-p))
+                  (let ((pw (ui-txt-w c "+50c" :role :ui :px 10 :motif-p motif-p)))
+                    (ui-txt c "+50c" (+ bx bw -14 (- pw)) (+ st-y st-h 4) #x5B7C7FFF :role :ui :px 10 :motif-p motif-p))))
+              ;; Compact 4-osc strip below
+              (paint-tuner-multi-cards v c bx (+ by vfd-h 8) bw cards-h reel ts motif-p))
+
+            ;; === RACK OVERLAY & MULTI-OSC STRIP TOP VFD WELL ===
+            (let* ((vfd-h 194)
+                   (note-w 186)
+                   (scope-w 204)
+                   (strobe-x (+ bx note-w 14))
+                   (strobe-w (max 220 (- bw note-w scope-w 28)))
+                   (scope-x (+ strobe-x strobe-w 14)))
+              (canvas-fill-machined-bevel c bx by bw vfd-h +slate-vfd-well+ #x2F4152FF #x04070AFF
+                                          :bevel 1 :sunken-p t :hairline-p t :sheen-p nil)
+              ;; Left column: Giant Note + Cents + Hz
+              (let ((nw (ui-txt-w c note-str :role :ui-bold :px 56 :motif-p motif-p))
+                    (cw (ui-txt-w c cents-str :role :ui-bold :px 18 :motif-p motif-p))
+                    (hw (ui-txt-w c hz-str :role :ui :px 12 :motif-p motif-p)))
+                (ui-txt c note-str (+ bx (max 8 (floor (- note-w nw) 2))) (+ by 22)
+                        col :role :ui-bold :px 56 :motif-p motif-p)
+                (let* ((pill-w (max 94 (+ cw 18)))
+                       (pill-x (+ bx (floor (- note-w pill-w) 2))))
+                  (canvas-fill-rect c pill-x (+ by 96) pill-w 28 (if locked #x103622FF #x0C161DFF))
+                  (canvas-stroke-rect c pill-x (+ by 96) pill-w 28 1 col)
+                  (ui-txt c cents-str (+ bx (floor (- note-w cw) 2)) (+ by 101)
+                          col :role :ui-bold :px 18 :motif-p motif-p))
+                (ui-txt c hz-str (+ bx (max 8 (floor (- note-w hw) 2))) (+ by 136)
+                        #x9ED8CAFF :role :ui :px 12 :motif-p motif-p)
+                (let ((tw (ui-txt-w c ref-str :role :ui :px 9 :motif-p motif-p)))
+                  (draw-clipped-text c ref-str (+ bx (max 6 (floor (- note-w tw) 2))) (+ by 158)
+                                     (- note-w 12) +slate-dim+ :role :ui :px 9 :motif-p motif-p)))
+              ;; Vertical divider 1
+              (canvas-fill-rect c (+ bx note-w 6) (+ by 10) 1 (- vfd-h 20) #x1A3038FF)
+              ;; Center column: Dual-band Peterson Strobe
+              (ui-txt c "DUAL-BAND VFD STROBE" strobe-x (+ by 10) #x7CA4A0FF :role :ui-bold :px 10 :motif-p motif-p)
+              (let* ((lw (+ 14 (ui-txt-w c dir-str :role :ui-bold :px 9 :motif-p motif-p)))
+                     (lx (+ strobe-x strobe-w (- lw))))
+                (canvas-fill-rect c lx (+ by 8) lw 16 (if locked +accent-green+ #x0E1B22FF))
+                (canvas-stroke-rect c lx (+ by 8) lw 16 1 (if locked +accent-green+ #x2B4850FF))
+                (ui-txt c dir-str (+ lx 7) (+ by 11) (if locked +black+ col) :role :ui-bold :px 9 :motif-p motif-p))
+              (paint-tuner-strobe c strobe-x (+ by 30) strobe-w 132 ts has-p locked cents)
+              (ui-txt c "-50c" strobe-x (+ by 168) #x5B7C7FFF :role :ui :px 10 :motif-p motif-p)
+              (let ((zw (ui-txt-w c "0.0c" :role :ui-bold :px 10 :motif-p motif-p)))
+                (ui-txt c "0.0c" (+ strobe-x (floor (- strobe-w zw) 2)) (+ by 168)
+                        +accent-green+ :role :ui-bold :px 10 :motif-p motif-p))
+              (let ((pw (ui-txt-w c "+50c" :role :ui :px 10 :motif-p motif-p)))
+                (ui-txt c "+50c" (+ strobe-x strobe-w (- pw)) (+ by 168) #x5B7C7FFF :role :ui :px 10 :motif-p motif-p))
+              ;; Vertical divider 2
+              (canvas-fill-rect c (- scope-x 7) (+ by 10) 1 (- vfd-h 20) #x1A3038FF)
+              ;; Right column: Live Triggered Waveform Scope + Input/Confidence readouts
+              (ui-txt c "INPUT TAP SCOPE" scope-x (+ by 10) #x7CA4A0FF :role :ui-bold :px 10 :motif-p motif-p)
+              (paint-tuner-scope c scope-x (+ by 30) (- scope-w 10) 92 ts has-p)
+              (let ((db-str (if (> rms 0.0001f0)
+                                (format nil "~,1f dBFS" (* 20.0f0 (log (float rms 1.0d0) 10.0d0)))
+                                "-inf dBFS"))
+                    (cf-str (if has-p (format nil "~d%" (round (* conf 100.0f0))) "--")))
+                (ui-txt c "INPUT" scope-x (+ by 130) +slate-dim+ :role :ui :px 10 :motif-p motif-p)
+                (ui-txt c db-str (+ scope-x 76) (+ by 130) +vfd-cyan+ :role :ui-bold :px 10 :motif-p motif-p)
+                (ui-txt c "CONF" scope-x (+ by 148) +slate-dim+ :role :ui :px 10 :motif-p motif-p)
+                (ui-txt c cf-str (+ scope-x 76) (+ by 148) +vfd-cyan+ :role :ui-bold :px 10 :motif-p motif-p)
+                (ui-txt c "TARGET" scope-x (+ by 166) +slate-dim+ :role :ui :px 10 :motif-p motif-p)
+                (ui-txt c (if has-p (format nil "~,1f Hz" thz) "--") (+ scope-x 76) (+ by 166)
+                        +accent-green+ :role :ui-bold :px 10 :motif-p motif-p))
+
+              ;; Optional Multi-Osc 4-Card Strip in :MULTI mode
+              (when (eq mode :multi)
+                (paint-tuner-multi-cards v c bx (+ by vfd-h 10) bw 94 reel ts motif-p))))
+
+        ;; Bottom Parameter Strip (all modes!)
+        (let* ((py (+ oy oh -34))
+               (px (+ ox 12))
+               (src-lbl (if tr (format nil "CH~2,'0d ~a" (1+ ti) (s:track-state-name tr)) "CH --")))
+          (canvas-draw-groove c (+ ox 10) (- py 6) (- ow 20) :hi-rgba hi :lo-rgba lo)
+          ;; Source selector
+          (ui-txt c "SRC" px (+ py 5) dim :role :ui-bold :px 10 :motif-p motif-p)
+          (incf px 28)
+          (paint-hw-btn v c px py 20 22 "<" nil ink hi lo btn-base :tuner-cycle-slot focus -1
+                        :role :ui-bold :px 11 :motif-p motif-p)
+          (incf px 22)
+          (canvas-fill-rect c px py 126 22 +slate-vfd-well+)
+          (canvas-stroke-rect c px py 126 22 1 #x2A3948FF)
+          (draw-clipped-text c src-lbl (+ px 6) (+ py 5) 114 +vfd-cyan+ :role :ui-bold :px 10 :motif-p motif-p)
+          (incf px 128)
+          (paint-hw-btn v c px py 20 22 ">" nil ink hi lo btn-base :tuner-cycle-slot focus 1
+                        :role :ui-bold :px 11 :motif-p motif-p)
+          (incf px 30)
+
+          ;; Reference A4 / Relative
+          (let ((a4-lbl (format nil "A4=~d" (round (s:tuner-a4-hz ts)))))
+            (paint-hw-btn v c px py 58 22 a4-lbl (when (eq (s:tuner-ref-mode ts) :abs) +vfd-cyan+)
+                          ink hi lo btn-base :tuner-ref-mode 0 0 :role :ui-bold :px 10 :motif-p motif-p)
+            (incf px 60)
+            (paint-hw-btn v c px py 18 22 "-" nil ink hi lo btn-base :tuner-a4 -1 0 :role :ui-bold :px 11 :motif-p motif-p)
+            (incf px 20)
+            (paint-hw-btn v c px py 18 22 "+" nil ink hi lo btn-base :tuner-a4 1 0 :role :ui-bold :px 11 :motif-p motif-p)
+            (incf px 22)
+            (paint-hw-btn v c px py 68 22 "REL CH1" (when (eq (s:tuner-ref-mode ts) :rel) +accent-cyan+)
+                          ink hi lo btn-base :tuner-ref-mode 1 0 :role :ui-bold :px 10 :motif-p motif-p)
+            (incf px 78))
+
+          ;; Interval presets (arg1 = hundredths of a semitone: 0, -1200, 700, 1200, 7)
+          (let ((cur-st (s:tuner-interval-st ts)))
+            (dolist (spec '(("UNI" 0 0.0f0 34) ("-OCT" -1200 -12.0f0 40)
+                            ("+5TH" 700 7.0f0 40) ("+OCT" 1200 12.0f0 42) ("+7c" 7 0.07f0 34)))
+              (let ((lbl (first spec)) (code (second spec)) (val (third spec)) (bw (fourth spec)))
+                (when (< (+ px bw) (+ ox ow -132))
+                  (paint-hw-btn v c px py bw 22 lbl
+                                (when (< (abs (- cur-st val)) 0.01f0) +accent-amber+)
+                                ink hi lo btn-base :tuner-interval code 0
+                                :role :ui-bold :px 9 :motif-p motif-p)
+                  (incf px (+ bw 3))))))
+
+          ;; Lock tolerance on right (+/-1c, +/-2c, +/-5c)
+          (let ((tx (+ ox ow -12))
+                (tol (s:tuner-tol-cents ts)))
+            (dolist (spec '(("5c" 5 28) ("2c" 2 28) ("1c" 1 28)))
+              (let ((lbl (first spec)) (val (second spec)) (bw (third spec)))
+                (decf tx bw)
+                (paint-hw-btn v c tx py bw 22 lbl
+                              (when (< (abs (- tol (float val 1.0f0))) 0.2f0) +accent-green+)
+                              ink hi lo btn-base :tuner-tol val 0
+                              :role :ui-bold :px 9 :motif-p motif-p)
+                (decf tx 3)))))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Retained UI Protocol Implementation
 ;;; ---------------------------------------------------------------------------
 
@@ -1469,6 +1893,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                              (decf rx 4))))
                     (rbtn (if motif-p "MOTIF" "SLATE") (when motif-p +accent-cyan+) :toggle-skin)
                     (rbtn (if compact "16-MIX" "8-WIDE") (when compact +accent-blue+) :toggle-density)
+                    (rbtn "TUNE" (when (s:session-tuner-open-p reel) +vfd-cyan+) :toggle-tuner)
                     (rbtn "ROUTES" (when (view-router-open-p v) +vfd-cyan+) :toggle-router)
                     (rbtn "DISARM" nil :disarm-all)
                     (rbtn "ARM" nil :arm-view)
@@ -1508,15 +1933,16 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                                  (show-toast
                                   (s:session-toast-text reel))
                                  (t
-                                  "Space: Play/Stop | R: Rec | 0: RTZ | W: Wave | P: Routes Matrix | Click SENDS on any strip"))
+                                  "Space: Play/Stop | R: Rec | 0: RTZ | W: Wave | T: Tuner | P: Routes Matrix"))
                                (+ x 10) (+ fy 5) (- w 20)
                                (if (or show-toast (>= (view-rename-idx v) 0)) +vfd-cyan+ +slate-dim+)
                                :role :ui :px 10 :motif-p motif-p))
 
-          ;; Floating Popovers & Full Patchbay Matrix Overlay (drawn on top, highest hit priority)
+          ;; Floating Popovers, Patchbay Matrix & Studio Eurorack Tuner Overlay (drawn on top, highest hit priority)
           (paint-patch-popover v canvas x y w h reel motif-p chrome-ramp)
           (paint-channel-sends-popover v canvas x y w h reel motif-p chrome-ramp)
-          (paint-router-overlay v canvas x y w h reel motif-p chrome-ramp))
+          (paint-router-overlay v canvas x y w h reel motif-p chrome-ramp)
+          (paint-tuner-overlay v canvas x y w h reel motif-p chrome-ramp))
       (error (e)
         (ignore-errors (s::set-toast reel (format nil "Render err: ~a" e)))))))
 
@@ -1777,6 +2203,37 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                                           (format nil "ROTO busy (~a held by another process)"
                                                   (or (mc:midi-controller-device-path ctrl) "midi")))
                                          (t "No Roto-Control / RawMIDI controller found")))))
+                      (:toggle-tuner
+                       (setf (view-patch-idx v) -1
+                             (view-sends-idx v) -1
+                             (view-router-open-p v) nil)
+                       (s:tuner-toggle reel))
+                      (:tuner-close
+                       (s:tuner-close reel))
+                      (:tuner-noop nil)
+                      (:tuner-mode
+                       (s:tuner-set-view-mode reel (case a1 (1 :multi) (2 :desk) (otherwise :rack))))
+                      (:tuner-select-slot
+                       (s:tuner-select-slot reel a1))
+                      (:tuner-cycle-slot
+                       (s:tuner-cycle-slot-track reel a1 a2))
+                      (:tuner-toggle-audition
+                       (let ((ts (s:session-tuner reel)))
+                         (s:tuner-set-audition reel (not (s:tuner-audition-p ts)))))
+                      (:tuner-toggle-ref
+                       (let ((ts (s:session-tuner reel)))
+                         (s:tuner-set-ref-sine reel (not (s:tuner-ref-sine-p ts)))))
+                      (:tuner-toggle-auto
+                       (let ((ts (s:session-tuner reel)))
+                         (setf (s:tuner-auto-follow-p ts) (not (s:tuner-auto-follow-p ts)))))
+                      (:tuner-ref-mode
+                       (s:tuner-set-ref-mode reel (if (= a1 1) :rel :abs)))
+                      (:tuner-a4
+                       (s:tuner-adjust-a4 reel a1))
+                      (:tuner-interval
+                       (s:tuner-set-interval reel (/ (float a1 1.0f0) 100.0f0)))
+                      (:tuner-tol
+                       (s:tuner-set-tol reel (float a1 1.0f0)))
                       (:rescan (s:rescan-rig reel))
                       (:restart-eng (s:restart-engine reel)))
                     (ui-invalidate v)))))))
@@ -1824,9 +2281,14 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
             (ui-invalidate v)
             (return-from win:app-handle-key t))
 
-          ;; Escape dismisses Patchbay Matrix, Sends Popover, or Source Patch Popover
+          ;; Escape dismisses Studio Tuner, Patchbay Matrix, Sends Popover, or Source Patch Popover
           (when (and (= ks #xff1b)
-                     (or (view-router-open-p v) (>= (view-sends-idx v) 0) (>= (view-patch-idx v) 0)))
+                     (or (s:session-tuner-open-p reel)
+                         (view-router-open-p v)
+                         (>= (view-sends-idx v) 0)
+                         (>= (view-patch-idx v) 0)))
+            (when (s:session-tuner-open-p reel)
+              (s:tuner-close reel))
             (setf (view-router-open-p v) nil
                   (view-sends-idx v) -1
                   (view-patch-idx v) -1)
@@ -1843,11 +2305,17 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                       ((= ks #xff51) (s:rewind-jump reel 5))  ; Left arrow
                       ((= ks #xff53) (s:forward-jump reel 5)) ; Right arrow
                       ((or (= ks (char-code #\p)) (= ks (char-code #\P)))
+                       (when (s:session-tuner-open-p reel) (s:tuner-close reel))
                        (setf (view-patch-idx v) -1
                              (view-sends-idx v) -1
                              (view-router-open-p v) (not (view-router-open-p v)))
                        (when (view-router-open-p v)
                          (setf (view-router-layer v) (s:session-layer reel))))
+                      ((or (= ks (char-code #\t)) (= ks (char-code #\T)))
+                       (setf (view-patch-idx v) -1
+                             (view-sends-idx v) -1
+                             (view-router-open-p v) nil)
+                       (s:tuner-toggle reel))
                       ((or (= ks (char-code #\w)) (= ks (char-code #\W)))
                        (setf (s:session-waveform-open-p reel)
                              (not (s:session-waveform-open-p reel)))
@@ -1973,7 +2441,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
 (defun deftape-package-version ()
   "Return the active DEFTAPE Tier 2 package SemVer string."
-  "0.3.5")
+  "0.4.0")
 
 (defun deftape-package-self-check ()
   "Headlessly verify DEFTAPE UI instantiation, PS1/PS2 3D deck rendering, sprite atlas,

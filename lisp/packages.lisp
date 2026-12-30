@@ -6,6 +6,8 @@
    #:+max-tracks+
    #:+max-aux-buses+
    #:+aux-bus-count+
+   #:+tuner-slots+
+   #:+tuner-scope-len+
    #:+sample-rate+
    #:+src-none+
    #:+src-hw-analog+
@@ -77,7 +79,20 @@
    #:engine-track-source-kind
    #:engine-status-text
    #:engine-active-sink-label
-   #:engine-test-flush-disk))
+   #:engine-test-flush-disk
+   #:engine-shm-version
+   #:engine-tuner-supported-p
+   #:engine-tuner-enabled-p
+   #:engine-tuner-seq
+   #:engine-tuner-slot-track
+   #:engine-tuner-slot-hz
+   #:engine-tuner-slot-conf
+   #:engine-tuner-slot-rms
+   #:engine-tuner-scope-sample
+   #:engine-set-tuner-enabled
+   #:engine-set-tuner-tracks
+   #:engine-set-tuner-audition
+   #:engine-set-tuner-ref))
 
 (defpackage #:deftape.session
   (:use #:cl)
@@ -267,7 +282,47 @@
    #:gain-to-db-string
    #:frames-to-vfd-into
    #:session-moving-p
-   #:make-headless-reel))
+   #:make-headless-reel
+   #:tuner-state
+   #:session-tuner
+   #:session-tuner-open-p
+   #:tuner-open-p
+   #:tuner-view-mode
+   #:tuner-tracks
+   #:tuner-focus-slot
+   #:tuner-a4-hz
+   #:tuner-tol-cents
+   #:tuner-ref-mode
+   #:tuner-interval-st
+   #:tuner-audition-p
+   #:tuner-ref-sine-p
+   #:tuner-auto-follow-p
+   #:tuner-slot-hz
+   #:tuner-slot-conf
+   #:tuner-slot-rms
+   #:tuner-slot-cents
+   #:tuner-slot-midi
+   #:tuner-slot-target-hz
+   #:tuner-slot-locked-p
+   #:tuner-scope-buf
+   #:tuner-strobe-coarse
+   #:tuner-strobe-fine
+   #:tuner-open
+   #:tuner-close
+   #:tuner-toggle
+   #:tuner-set-slot-track
+   #:tuner-cycle-slot-track
+   #:tuner-select-slot
+   #:tuner-set-audition
+   #:tuner-set-ref-sine
+   #:tuner-adjust-a4
+   #:tuner-set-ref-mode
+   #:tuner-set-interval
+   #:tuner-set-tol
+   #:tuner-set-view-mode
+   #:tuner-note-name
+   #:tuner-compute-readout
+   #:poll-tuner))
 
 (defpackage #:deftape.midi
   (:use #:cl)
