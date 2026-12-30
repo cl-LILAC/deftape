@@ -179,7 +179,7 @@
                (assert-true (tx-has-sysex-p #x0A #x03) "Expected DAW_PING_RESP (0A 03) after PING_DAW")
                (setf tx-log '())
 
-               ;; Feed ROTO_DAW_CONNECTED -> expect VU points, NUM_SENDS, OCTA A/B + C/D names, TRACK_DETAILS, END
+               ;; Feed ROTO_DAW_CONNECTED -> expect VU points, NUM_SENDS, OCTA A/B + C/D names, TRACK_DETAILS, END (EXACTLY ONCE!)
                (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x0C #xF7))
                (assert-true (mc:midi-controller-roto-connected-p ctrl) "Roto must report connected")
                (assert-true (tx-has-sysex-p #x0C #x0B) "Expected SET_MIX_VU_METER_POINTS (0C 0B)")
@@ -190,8 +190,24 @@
                (assert-true (tx-has-ascii-p "REVERB") "Send names must include REVERB")
                (assert-true (tx-has-sysex-p #x0A #x07) "Expected TRACK_DETAILS (0A 07)")
                (assert-true (tx-has-sysex-p #x0A #x08) "Expected TRACK_DETAILS_END (0A 08)")
+               (assert-true (= 1 (count-if (lambda (pkt)
+                                             (and (>= (length pkt) 8)
+                                                  (= (aref pkt 5) #x0A)
+                                                  (= (aref pkt 6) #x08)))
+                                           tx-log))
+                            "ROTO_DAW_CONNECTED must emit TRACK_DETAILS_END exactly once (no duplicate bursts)")
                (assert-true (tx-has-sysex-p #x0C #x04) "Expected DAW_SELECT_TRACK (0C 04)")
                (assert-true (tx-has-sysex-p #x0A #x0B) "Expected TRANSPORT_STATUS (0A 0B)")
+
+               ;; MIX_REFRESH (0C 09) emits a clean single refresh
+               (setf tx-log '())
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x09 #xF7))
+               (assert-true (= 1 (count-if (lambda (pkt)
+                                             (and (>= (length pkt) 8)
+                                                  (= (aref pkt 5) #x0A)
+                                                  (= (aref pkt 6) #x08)))
+                                           tx-log))
+                            "MIX_REFRESH must emit TRACK_DETAILS_END exactly once")
 
                ;; PLUGIN mode (0B 01) should cleanly report ROTO: PLUGIN (MIX) and recover on 0C 01
                (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0B #x01 0 #xF7))
@@ -277,7 +293,37 @@
                    (assert-true (zerop delta)
                                 "poll-midi-controller allocated ~d bytes across 2048 idle polls (expected 0 B)"
                                 delta)
-                   (format t "[PASS] Roto-Control SysEx v1.6 + Generic MIDI + 0 B idle gate (2048 polls = 0 B)~%")))))
+                   (format t "[PASS] Roto-Control SysEx v1.6 + Generic MIDI + 0 B idle gate (2048 polls = 0 B)~%")))
+
+               ;; 4c. Resilience tests: O_CLOEXEC, CC deferral while SysEx drains, dead-fd EBADF recovery, ROTO: BUSY
+               (multiple-value-bind (nfd nerr) (deftape.midi::%open-rawmidi-fd "/dev/null")
+                 (assert-true (and (>= nfd 0) (zerop nerr)) "Expected /dev/null open to succeed")
+                 (unwind-protect
+                      (progn
+                        (assert-true (= 1 (logand 1 (sb-posix:fcntl nfd sb-posix:f-getfd)))
+                                     "RawMIDI fd MUST have FD_CLOEXEC set so child processes never inherit it")
+                        ;; Attach to controller and verify SysEx queues without dropping + defers knob CCs
+                        (let ((hw-ctrl (mc:make-midi-controller :fd nfd :is-roto-p t :auto-reconnect-p nil)))
+                          (mc:feed-midi-bytes hw-ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x0C #xF7))
+                          (assert-true (mc:midi-controller-tx-pending-p hw-ctrl)
+                                       "Live fd ROTO_DAW_CONNECTED must pace SysEx through TX queue")
+                          (assert-true (= -1 (aref (deftape.midi::%mc-shadow-knobs hw-ctrl) 0))
+                                       "Knob CCs must be deferred while SysEx setup burst is still queued")
+                          ;; Simulate dead fd (EBADF) by closing fd underneath and polling
+                          (sb-posix:close nfd)
+                          (setf nfd -1)
+                          (let ((changed (mc:poll-midi-controller hw-ctrl reel)))
+                            (assert-true changed "Dead fd detection must report UI change")
+                            (assert-true (not (mc:midi-controller-connected-p hw-ctrl))
+                                         "Dead fd must be closed & disconnected cleanly")
+                            (assert-true (not (mc:midi-controller-roto-connected-p hw-ctrl))
+                                         "Dead fd must clear roto-connected-p"))
+                          ;; EBUSY status label check
+                          (setf (deftape.midi::%mc-last-open-errno hw-ctrl) sb-posix:ebusy)
+                          (assert-true (string= (mc:midi-controller-mode-label hw-ctrl reel) "ROTO: BUSY")
+                                       "EBUSY must surface as ROTO: BUSY")
+                          (format t "[PASS] O_CLOEXEC, TX CC-deferral, dead-fd disconnect & ROTO: BUSY resilience~%")))
+                   (when (>= nfd 0) (ignore-errors (sb-posix:close nfd)))))))
 
            ;; 5. Shared service auto-start, attach-if-running, and clean restart proof
            (let* ((sock (format nil "/tmp/deftape-svc-test-~d.sock" (get-universal-time)))

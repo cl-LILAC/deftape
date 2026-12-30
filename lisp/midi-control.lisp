@@ -59,6 +59,9 @@
 
 (defconstant +daw-type-ableton+ #x01)
 (defconstant +roto-name-len+    12)
+(defconstant +tx-q-slots+       64)
+(defconstant +o-cloexec-linux+  #x80000)
+(defconstant +fd-cloexec+       1)
 
 ;; Colour Scheme indices from Appendix A of ROTO-CONTROL_SYSEX_API_v1.6.pdf
 (defconstant +col-analog+ 22) ; #10A4E5 cyan-blue
@@ -109,6 +112,9 @@
    (device-path       :initarg :device-path       :initform nil         :accessor midi-controller-device-path)
    (is-roto-p         :initarg :is-roto-p         :initform nil         :accessor %mc-is-roto-p)
    (roto-connected-p  :initarg :roto-connected-p  :initform nil         :accessor midi-controller-roto-connected-p)
+   (auto-reconnect-p  :initarg :auto-reconnect-p  :initform t           :accessor %mc-auto-reconnect-p)
+   (last-open-errno   :initarg :last-open-errno   :initform 0           :accessor %mc-last-open-errno)
+   (last-retry-tick   :initform 0                                       :accessor %mc-last-retry-tick)
    (tx-hook           :initarg :tx-hook           :initform nil         :accessor %mc-tx-hook)
    (cc-map            :initarg :cc-map            :initform (default-generic-cc-map) :accessor midi-controller-cc-map)
    (status-text       :initarg :status-text       :initform "ROTO: IDLE" :accessor midi-controller-status-text)
@@ -116,16 +122,16 @@
    (all-tracks-mode   :initform 0      :accessor midi-controller-all-tracks-mode) ; 0=audio, 1=master/aux
    (knob-mode         :initform :level :accessor midi-controller-knob-mode)       ; :level | :pan | :send
    (switch-mode       :initform :mute  :accessor midi-controller-switch-mode)     ; :mute | :solo | :arm
-   (send-index        :initform 0      :accessor midi-controller-send-index)      ; 0=Octa A/B, 1=Octa C/D
+   (send-index        :initform 0      :accessor midi-controller-send-index)      ; 0..7 configurable aux bus
    (focus-mode-p      :initform nil    :accessor midi-controller-focus-mode-p)
    (plugin-mode-p     :initform nil    :accessor %mc-plugin-mode-p)
    (bank-first-track  :initform 0      :accessor midi-controller-bank-first-track)
-   ;; Pre-allocated 32-slot x 128B non-blocking SysEx TX pacing ring queue (5 ms spacing)
-   (tx-q-bufs         :initform (let ((v (make-array 32)))
-                                  (dotimes (i 32 v)
+   ;; Pre-allocated 64-slot x 128B non-blocking SysEx TX pacing ring queue (5 ms spacing)
+   (tx-q-bufs         :initform (let ((v (make-array +tx-q-slots+)))
+                                  (dotimes (i +tx-q-slots+ v)
                                     (setf (svref v i) (make-array 128 :element-type '(unsigned-byte 8)))))
                       :reader %mc-tx-q-bufs)
-   (tx-q-lens         :initform (make-array 32 :element-type 'fixnum :initial-element 0) :reader %mc-tx-q-lens)
+   (tx-q-lens         :initform (make-array +tx-q-slots+ :element-type 'fixnum :initial-element 0) :reader %mc-tx-q-lens)
    (tx-q-head         :initform 0      :accessor %mc-tx-q-head)
    (tx-q-tail         :initform 0      :accessor %mc-tx-q-tail)
    (tx-q-last-tick    :initform 0      :accessor %mc-tx-q-last-tick)
@@ -174,7 +180,11 @@
 (defun midi-controller-mode-label (ctrl &optional sess)
   "Return a short cached ASCII mode label for CTRL."
   (cond
-    ((or (null ctrl) (not (midi-controller-connected-p ctrl))) "ROTO: IDLE")
+    ((null ctrl) "ROTO: IDLE")
+    ((not (midi-controller-connected-p ctrl))
+     (if (= (%mc-last-open-errno ctrl) sb-posix:ebusy)
+         "ROTO: BUSY"
+         "ROTO: IDLE"))
     ((midi-controller-roto-connected-p ctrl)
      (cond
        ((%mc-plugin-mode-p ctrl) "ROTO: PLUGIN (MIX)")
@@ -195,9 +205,72 @@
     (t "MIDI: CC")))
 
 (defun %update-status-text (ctrl sess)
-  (let ((lbl (midi-controller-mode-label ctrl sess)))
+  (let* ((lbl (midi-controller-mode-label ctrl sess))
+         (changed (not (string= lbl (midi-controller-status-text ctrl)))))
     (setf (midi-controller-status-text ctrl) lbl)
-    (when sess (setf (s:session-roto-status-text sess) lbl))))
+    (when sess (setf (s:session-roto-status-text sess) lbl))
+    changed))
+
+(defun %fatal-io-errno-p (err)
+  "Return T when POSIX ERR indicates a dead/disconnected RawMIDI fd rather than nonblocking EAGAIN/EINTR."
+  (and (integerp err)
+       (/= err 0)
+       (/= err sb-posix:eagain)
+       (/= err sb-posix:ewouldblock)
+       (/= err sb-posix:eintr)))
+
+(defun %flush-tx-queue (ctrl)
+  "Discard any pending paced SysEx packets in CTRL's TX ring queue."
+  (setf (%mc-tx-q-head ctrl) 0
+        (%mc-tx-q-tail ctrl) 0))
+
+(defun %reset-parser (ctrl)
+  "Reset CTRL's MIDI 1.0 byte stream parser to a clean ground state."
+  (setf (%mc-in-sysex-p ctrl) nil
+        (%mc-sysex-len ctrl) 0
+        (%mc-running-status ctrl) 0
+        (%mc-data-byte-0 ctrl) -1))
+
+(defun %open-rawmidi-fd (path)
+  "Open PATH nonblocking with O_CLOEXEC + F_SETFD FD_CLOEXEC so child processes never inherit ALSA RawMIDI fds.
+Returns (values fd errno)."
+  (handler-case
+      (let ((fd (sb-posix:open path (logior sb-posix:o-rdwr sb-posix:o-nonblock +o-cloexec-linux+))))
+        (ignore-errors (sb-posix:fcntl fd sb-posix:f-setfd +fd-cloexec+))
+        (values fd 0))
+    (sb-posix:syscall-error (e)
+      (values -1 (sb-posix:syscall-errno e)))
+    (error ()
+      (values -1 -1))))
+
+(defun %drain-rx-fd (ctrl)
+  "Nonblockingly drain stale kernel RX bytes right after opening CTRL's RawMIDI fd."
+  (let ((fd (%mc-fd ctrl))
+        (buf (%mc-rx-buf ctrl)))
+    (when (>= fd 0)
+      (dotimes (i 32)
+        (multiple-value-bind (n err)
+            (sb-sys:with-pinned-objects (buf)
+              (sb-unix:unix-read fd (sb-sys:vector-sap buf) 512))
+          (declare (ignore err))
+          (when (or (null n) (<= (the fixnum n) 0))
+            (return)))))))
+
+(defun %handle-fd-disconnect (ctrl sess)
+  "Close a dead/unplugged RawMIDI fd cleanly and arm automatic hot-plug rediscovery."
+  (let ((fd (%mc-fd ctrl)))
+    (when (>= fd 0)
+      (ignore-errors (sb-posix:close fd))
+      (setf (%mc-fd ctrl) -1)))
+  (setf (midi-controller-roto-connected-p ctrl) nil
+        (%mc-plugin-mode-p ctrl) nil
+        (%mc-last-open-errno ctrl) 0
+        (%mc-last-retry-tick ctrl) (get-internal-real-time))
+  (%flush-tx-queue ctrl)
+  (%reset-parser ctrl)
+  (%reset-shadows ctrl)
+  (%update-status-text ctrl sess)
+  t)
 
 ;;; ---------------------------------------------------------------------------
 ;;; ALSA RawMIDI Hardware Discovery & Low-Level Nonblocking TX/RX
@@ -220,8 +293,9 @@
                 (return-from discover-roto-control-path dev))))))))
   nil)
 
-(defun %tx-bytes (ctrl vec len)
-  "Write LEN bytes from VEC to CTRL's ALSA RawMIDI fd and/or test TX hook (0 B on fd path)."
+(defun %tx-bytes (ctrl vec len &optional sess)
+  "Write LEN bytes from VEC to CTRL's ALSA RawMIDI fd and/or test TX hook (0 B on fd path).
+Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediately."
   (declare (type (simple-array (unsigned-byte 8) (*)) vec)
            (type fixnum len))
   (let ((hook (%mc-tx-hook ctrl)))
@@ -229,8 +303,11 @@
       (funcall hook (subseq vec 0 len))))
   (let ((fd (%mc-fd ctrl)))
     (when (and (>= fd 0) (plusp len))
-      (sb-sys:with-pinned-objects (vec)
-        (sb-unix:unix-write fd (sb-sys:vector-sap vec) 0 len)))))
+      (multiple-value-bind (n err)
+          (sb-sys:with-pinned-objects (vec)
+            (sb-unix:unix-write fd (sb-sys:vector-sap vec) 0 len))
+        (when (and (null n) (%fatal-io-errno-p err))
+          (%handle-fd-disconnect ctrl sess))))))
 
 (defun %tx-sysex-buf (ctrl vec len)
   "Send SysEx buffer LEN bytes immediately on test hook, or enqueue with 5 ms hardware pacing on live fd."
@@ -238,9 +315,11 @@
            (type fixnum len))
   (if (or (%mc-tx-hook ctrl) (< (%mc-fd ctrl) 0))
       (%tx-bytes ctrl vec len)
-      (let* ((head (the fixnum (%mc-tx-q-head ctrl)))
+      (let* ((bufs (%mc-tx-q-bufs ctrl))
+             (cap (length bufs))
+             (head (the fixnum (%mc-tx-q-head ctrl)))
              (tail (the fixnum (%mc-tx-q-tail ctrl)))
-             (next (logand (1+ tail) 31)))
+             (next (mod (1+ tail) cap)))
         ;; If queue is empty and >=5 ms since last SysEx, send immediately!
         (let ((now (get-internal-real-time))
               (min-dt (floor internal-time-units-per-second 200))) ; 5 ms
@@ -249,14 +328,14 @@
                 (setf (%mc-tx-q-last-tick ctrl) now)
                 (%tx-bytes ctrl vec len))
               (when (and (/= next head) (<= len 128))
-                (let ((dst (svref (%mc-tx-q-bufs ctrl) tail)))
+                (let ((dst (svref bufs tail)))
                   (declare (type (simple-array (unsigned-byte 8) (*)) dst))
                   (dotimes (i len)
                     (setf (aref dst i) (aref vec i)))
                   (setf (aref (%mc-tx-q-lens ctrl) tail) len
                         (%mc-tx-q-tail ctrl) next))))))))
 
-(defun %drain-tx-queue (ctrl)
+(defun %drain-tx-queue (ctrl &optional sess)
   "Drain at most one paced SysEx packet every 5 ms (0 B steady-state when empty)."
   (let ((head (the fixnum (%mc-tx-q-head ctrl)))
         (tail (the fixnum (%mc-tx-q-tail ctrl))))
@@ -264,11 +343,13 @@
       (let ((now (get-internal-real-time))
             (min-dt (floor internal-time-units-per-second 200))) ; 5 ms
         (when (>= (- now (%mc-tx-q-last-tick ctrl)) min-dt)
-          (let ((buf (svref (%mc-tx-q-bufs ctrl) head))
-                (len (aref (%mc-tx-q-lens ctrl) head)))
-            (setf (%mc-tx-q-head ctrl) (logand (1+ head) 31)
+          (let* ((bufs (%mc-tx-q-bufs ctrl))
+                 (cap (length bufs))
+                 (buf (svref bufs head))
+                 (len (aref (%mc-tx-q-lens ctrl) head)))
+            (setf (%mc-tx-q-head ctrl) (mod (1+ head) cap)
                   (%mc-tx-q-last-tick ctrl) now)
-            (%tx-bytes ctrl buf len)))))))
+            (%tx-bytes ctrl buf len sess)))))))
 
 (defun %tx-cc (ctrl status cc val)
   "Send a 3-byte MIDI CC message without heap allocation."
@@ -327,6 +408,26 @@
         (incf pos)))
     (setf (aref buf pos) #xF7)
     (%tx-sysex-buf ctrl buf (1+ pos))))
+
+(defun %tx-roto-sysex-immediate (ctrl group cmd &rest payload-bytes)
+  "Send a small handshake SysEx reply immediately (bypassing the pacing queue) so PING_DAW never times out."
+  (let ((buf (%mc-tx-buf ctrl))
+        (pos 0))
+    (setf (aref buf 0) #xF0
+          (aref buf 1) +mi-sysex-1+
+          (aref buf 2) +mi-sysex-2+
+          (aref buf 3) +mi-sysex-3+
+          (aref buf 4) +roto-dev-id+
+          (aref buf 5) (logand group #x7F)
+          (aref buf 6) (logand cmd #x7F)
+          pos 7)
+    (dolist (b payload-bytes)
+      (when (< pos 254)
+        (setf (aref buf pos) (logand b #x7F))
+        (incf pos)))
+    (setf (aref buf pos) #xF7)
+    (setf (%mc-tx-q-last-tick ctrl) (get-internal-real-time))
+    (%tx-bytes ctrl buf (1+ pos))))
 
 (defun %tx-roto-track-details (ctrl track-idx name color-scheme grouped-p)
   "Send 0A 07 TRACK_DETAILS <ti:2> <13B name> <color> <grouped>."
@@ -427,22 +528,26 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun open-midi-controller (&key device-path (auto-discover t) tx-hook)
-  "Open ALSA RawMIDI device (auto-discovering Roto-Control by default) and initiate handshake."
+  "Open ALSA RawMIDI device with O_CLOEXEC (auto-discovering Roto-Control by default) and initiate handshake."
   (let* ((discovered (when (or auto-discover device-path) (discover-roto-control-path)))
          (path (or device-path (and auto-discover discovered)))
          (roto-p (or (and path discovered (string= path discovered))
                      (and tx-hook t)))
-         (fd -1))
+         (fd -1)
+         (open-err 0))
     (when (and path (null tx-hook))
-      (setf fd (handler-case
-                   (sb-posix:open path (logior sb-posix:o-rdwr sb-posix:o-nonblock))
-                 (error () -1))))
+      (multiple-value-setq (fd open-err) (%open-rawmidi-fd path)))
     (let ((ctrl (make-midi-controller :fd fd
                                       :device-path path
                                       :is-roto-p roto-p
+                                      :auto-reconnect-p (and auto-discover (null tx-hook))
+                                      :last-open-errno open-err
                                       :tx-hook tx-hook)))
+      (setf (%mc-last-retry-tick ctrl) (get-internal-real-time))
+      (when (>= fd 0)
+        (%drain-rx-fd ctrl))
       (when (and (midi-controller-connected-p ctrl) roto-p)
-        (%tx-roto-sysex ctrl +grp-general+ +cmd-daw-started+)
+        (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-daw-started+)
         (setf (%mc-last-ping-tick ctrl) (get-internal-real-time)))
       (setf (midi-controller-status-text ctrl) (midi-controller-mode-label ctrl))
       ctrl)))
@@ -454,11 +559,15 @@
       (when (>= fd 0)
         (ignore-errors (sb-posix:close fd))
         (setf (%mc-fd ctrl) -1)))
+    (%flush-tx-queue ctrl)
+    (%reset-parser ctrl)
     (setf (midi-controller-roto-connected-p ctrl) nil
+          (%mc-plugin-mode-p ctrl) nil
+          (%mc-last-open-errno ctrl) 0
           (midi-controller-status-text ctrl) "ROTO: IDLE")))
 
 (defun reconnect-midi-controller (sess)
-  "Close any stale MIDI handle, rediscover Roto-Control, and send DAW_STARTED handshake."
+  "Close any stale MIDI handle, rediscover Roto-Control, drain stale RX bytes, and send a fresh DAW_STARTED handshake."
   (when (s:session-midi-ctrl sess)
     (close-midi-controller (s:session-midi-ctrl sess)))
   (let ((ctrl (open-midi-controller :auto-discover t)))
@@ -700,37 +809,35 @@
           ((= grp +grp-general+)
            (cond
              ((= cmd +cmd-ping-daw+)
-              (%tx-roto-sysex ctrl +grp-general+ +cmd-daw-ping-resp+ +daw-type-ableton+))
+              (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-daw-ping-resp+ +daw-type-ableton+)
+              nil)
              ((= cmd +cmd-roto-daw-connected+)
+              (%flush-tx-queue ctrl)
               (setf (midi-controller-roto-connected-p ctrl) t
                     (%mc-plugin-mode-p ctrl) nil)
               (%reset-shadows ctrl)
               (%tx-roto-sysex ctrl +grp-mixer+ +mix-vu-points+ 87 113)
-              (%tx-roto-sysex ctrl +grp-mixer+ +mix-num-sends+ eng:+aux-bus-count+)
-              (%tx-roto-send-names ctrl sess)
-              (%push-roto-bank-details ctrl sess)
-              (%tx-roto-transport ctrl sess)
               (%update-status-text ctrl sess)
               (sync-midi-controller ctrl sess :force t)
               t)
              ((and (= cmd +cmd-set-first-track+) (>= len 9))
               (let ((ft (logior (ash (aref buf 7) 7) (aref buf 8))))
+                (%flush-tx-queue ctrl)
                 (setf (midi-controller-bank-first-track ctrl) (max 0 (min 32 (* 8 (floor ft 8)))))
                 (when (= (midi-controller-all-tracks-mode ctrl) 0)
                   (setf (s:session-layer sess) (%first-track->layer (midi-controller-bank-first-track ctrl)))
                   (s:refresh-cached-counts sess))
                 (%reset-shadows ctrl)
-                (%push-roto-bank-details ctrl sess)
                 (sync-midi-controller ctrl sess :force t)
                 t))
              ((or (= cmd +cmd-page-left+) (= cmd +cmd-page-right+))
               (let* ((delta (if (= cmd +cmd-page-left+) -8 8))
                      (nxt (max 0 (min 32 (+ (midi-controller-bank-first-track ctrl) delta)))))
+                (%flush-tx-queue ctrl)
                 (setf (midi-controller-bank-first-track ctrl) nxt
                       (s:session-layer sess) (%first-track->layer nxt))
                 (s:refresh-cached-counts sess)
                 (%reset-shadows ctrl)
-                (%push-roto-bank-details ctrl sess)
                 (sync-midi-controller ctrl sess :force t)
                 t))
              ((and (= cmd +cmd-roto-select-track+) (>= len 9))
@@ -747,6 +854,7 @@
           ;; PLUGIN (0x0B): DEFTAPE has no VSTs; report status clearly so user knows to press MIX
           ((= grp +grp-plugin+)
            (when (= cmd #x01)
+             (%flush-tx-queue ctrl)
              (setf (%mc-plugin-mode-p ctrl) t)
              (%update-status-text ctrl sess)
              (%tx-roto-sysex ctrl +grp-plugin+ #x02 0) ; NUM_DEVICES = 0
@@ -761,6 +869,7 @@
                     (km (aref buf 8))
                     (sm (aref buf 9))
                     (si (if (>= len 12) (aref buf 10) 0)))
+                (%flush-tx-queue ctrl)
                 (setf (%mc-plugin-mode-p ctrl) nil
                       (midi-controller-focus-mode-p ctrl) nil
                       (midi-controller-all-tracks-mode ctrl) am
@@ -769,27 +878,27 @@
                       (midi-controller-send-index ctrl) (max 0 (min (1- eng:+aux-bus-count+) si)))
                 (%update-status-text ctrl sess)
                 (%reset-shadows ctrl)
-                (%tx-roto-sysex ctrl +grp-mixer+ +mix-num-sends+ eng:+aux-bus-count+)
-                (%tx-roto-send-names ctrl sess)
-                (%push-roto-bank-details ctrl sess)
                 (sync-midi-controller ctrl sess :force t)
                 t))
              ((= cmd +mix-set-track-focus+)
+              (%flush-tx-queue ctrl)
               (setf (%mc-plugin-mode-p ctrl) nil
                     (midi-controller-focus-mode-p ctrl) t)
               (%update-status-text ctrl sess)
               (%reset-shadows ctrl)
-              (%tx-roto-sysex ctrl +grp-mixer+ +mix-num-sends+ eng:+aux-bus-count+)
-              (%tx-roto-send-names ctrl sess)
-              (%push-roto-bank-details ctrl sess)
               (sync-midi-controller ctrl sess :force t)
               t)
              ((and (= cmd +mix-set-all-mode+) (>= len 8))
+              (%flush-tx-queue ctrl)
               (setf (%mc-plugin-mode-p ctrl) nil
                     (midi-controller-all-tracks-mode ctrl) (aref buf 7))
               (%update-status-text ctrl sess)
               (%reset-shadows ctrl)
-              (%push-roto-bank-details ctrl sess)
+              (sync-midi-controller ctrl sess :force t)
+              t)
+             ((= cmd +mix-refresh+)
+              (%flush-tx-queue ctrl)
+              (%reset-shadows ctrl)
               (sync-midi-controller ctrl sess :force t)
               t)
              ((= cmd +mix-req-send-names+)
@@ -1018,8 +1127,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun sync-midi-controller (ctrl sess &key force)
-  "Push any changed DEFTAPE state (bank, names, motorized knobs, LEDs, transport, VU rings)
-to Roto-Control. Allocates 0 B when state is unchanged."
+  "Push any changed DEFTAPE state (sends, bank, names, transport, VU states, then motorized knobs, LEDs, VU rings)
+to Roto-Control. Defers raw CC updates until queued SysEx setup frames finish draining. Allocates 0 B when unchanged."
   (unless (and ctrl sess (midi-controller-roto-connected-p ctrl))
     (return-from sync-midi-controller nil))
   (let* ((now (get-internal-real-time))
@@ -1030,17 +1139,10 @@ to Roto-Control. Allocates 0 B when state is unchanged."
          (svu (%mc-shadow-vu-states ctrl))
          (smeters (%mc-shadow-meters ctrl))
          (sup (%mc-rx-suppress-until ctrl))
-         (touched (%mc-touched ctrl)))
-    ;; 1) Sync bank/layer switch made from DEFTAPE GUI -> Roto hardware
-    (let ((cur-layer (s:session-layer sess)))
-      (when (or force (not (eq cur-layer (%mc-shadow-layer ctrl))))
-        (unless (eq cur-layer :active)
-          (setf (midi-controller-bank-first-track ctrl) (%layer->first-track cur-layer)))
-        (%push-roto-bank-details ctrl sess)))
-
-    ;; 2) Sync all 8 Aux send names if renamed (0 B eq check!)
-    (let ((saux (%mc-shadow-aux-names ctrl))
-          (aux-dirty force))
+         (touched (%mc-touched ctrl))
+         (aux-dirty force))
+    ;; 1) Sync all 8 Aux send names first (0 B eq check!) so Roto knows send names before bank details
+    (let ((saux (%mc-shadow-aux-names ctrl)))
       (dotimes (b eng:+aux-bus-count+)
         (let ((nm (s:aux-bus-name (s:session-aux-bus sess b))))
           (unless (eq nm (svref saux b))
@@ -1048,13 +1150,17 @@ to Roto-Control. Allocates 0 B when state is unchanged."
                   aux-dirty t))))
       (when aux-dirty
         (%tx-roto-sysex ctrl +grp-mixer+ +mix-num-sends+ eng:+aux-bus-count+)
-        (%tx-roto-send-names ctrl sess)
-        (when (= (midi-controller-all-tracks-mode ctrl) 1)
-          (%push-roto-bank-details ctrl sess))))
+        (%tx-roto-send-names ctrl sess)))
 
-    ;; 3) Sync track name or arm-color changes on visible 8 slots (0 B eq check!)
-    (when (= (midi-controller-all-tracks-mode ctrl) 0)
-      (let ((names-dirty nil))
+    ;; 2) Sync bank/layer switch, Aux bus rename in Master mode, or track name/color change (AT MOST ONCE!)
+    (let* ((cur-layer (s:session-layer sess))
+           (layer-changed (or force (not (eq cur-layer (%mc-shadow-layer ctrl)))))
+           (bank-dirty (or layer-changed
+                           (and aux-dirty (= (midi-controller-all-tracks-mode ctrl) 1)))))
+      (when layer-changed
+        (unless (eq cur-layer :active)
+          (setf (midi-controller-bank-first-track ctrl) (%layer->first-track cur-layer))))
+      (when (and (not bank-dirty) (= (midi-controller-all-tracks-mode ctrl) 0))
         (dotimes (slot 8)
           (let ((ti (%slot->track-index ctrl sess slot)))
             (if (>= ti 0)
@@ -1063,30 +1169,13 @@ to Roto-Control. Allocates 0 B when state is unchanged."
                        (col (%track-color-scheme tr)))
                   (when (or (not (eq nm (aref snames slot)))
                             (/= col (aref scols slot)))
-                    (setf names-dirty t)))
+                    (setf bank-dirty t)))
                 (when (aref snames slot)
-                  (setf names-dirty t)))))
-        (when names-dirty
-          (%push-roto-bank-details ctrl sess))))
+                  (setf bank-dirty t))))))
+      (when bank-dirty
+        (%push-roto-bank-details ctrl sess)))
 
-    ;; 4) Sync motorized 14-bit knob positions (skipping touched / suppressed knobs!)
-    (dotimes (slot 8)
-      (let ((target (%slot-target-u14 ctrl sess slot)))
-        (when (and (>= target 0)
-                   (zerop (sbit touched slot))
-                   (>= now (aref sup slot))
-                   (or force (/= target (aref sknobs slot))))
-          (setf (aref sknobs slot) target)
-          (%tx-cc14 ctrl (+ +roto-knob-msb-0+ slot) target))))
-
-    ;; 5) Sync RGB button LEDs (Mute / Solo / Rec Arm / Master switches)
-    (dotimes (slot 8)
-      (let ((led (%slot-target-led ctrl sess slot)))
-        (when (or force (/= led (aref sleds slot)))
-          (setf (aref sleds slot) led)
-          (%tx-cc ctrl +roto-cc-status+ (+ +roto-switch-0+ slot) (if (= led 1) 127 0)))))
-
-    ;; 6) Sync Transport LEDs
+    ;; 3) Sync Transport LEDs (SysEx)
     (let* ((e (s:session-engine sess))
            (tbits (logior (if (and e (eng:engine-playing-p e)) 1 0)
                           (if (and e (eng:engine-recording-p e)) 2 0))))
@@ -1094,7 +1183,7 @@ to Roto-Control. Allocates 0 B when state is unchanged."
         (setf (%mc-shadow-transport ctrl) tbits)
         (%tx-roto-transport ctrl sess)))
 
-    ;; 7) Sync VU meter active states (grey out muted tracks)
+    ;; 4) Sync VU meter active states (SysEx — grey out muted tracks)
     (when (and (not (midi-controller-focus-mode-p ctrl))
                (= (midi-controller-all-tracks-mode ctrl) 0))
       (let ((vu-dirty nil))
@@ -1108,6 +1197,28 @@ to Roto-Control. Allocates 0 B when state is unchanged."
           (%tx-roto-sysex ctrl +grp-mixer+ +mix-vu-states+
                           (aref svu 0) (aref svu 1) (aref svu 2) (aref svu 3)
                           (aref svu 4) (aref svu 5) (aref svu 6) (aref svu 7)))))
+
+    ;; 5) Never interleave raw CCs ahead of queued SysEx setup frames (TRACK_DETAILS / TRACK_DETAILS_END)!
+    ;; Shadow caches for knobs/LEDs/meters remain dirty (-1) and flush immediately once the queue empties.
+    (when (midi-controller-tx-pending-p ctrl)
+      (return-from sync-midi-controller nil))
+
+    ;; 6) Sync motorized 14-bit knob positions (skipping touched / suppressed knobs!)
+    (dotimes (slot 8)
+      (let ((target (%slot-target-u14 ctrl sess slot)))
+        (when (and (>= target 0)
+                   (zerop (sbit touched slot))
+                   (>= now (aref sup slot))
+                   (or force (/= target (aref sknobs slot))))
+          (setf (aref sknobs slot) target)
+          (%tx-cc14 ctrl (+ +roto-knob-msb-0+ slot) target))))
+
+    ;; 7) Sync RGB button LEDs (Mute / Solo / Rec Arm / Master switches)
+    (dotimes (slot 8)
+      (let ((led (%slot-target-led ctrl sess slot)))
+        (when (or force (/= led (aref sleds slot)))
+          (setf (aref sleds slot) led)
+          (%tx-cc ctrl +roto-cc-status+ (+ +roto-switch-0+ slot) (if (= led 1) 127 0)))))
 
     ;; 8) Stream live VU meter rings at ~25 Hz (ONLY when meter byte actually changed -> 0 B idle!)
     (let ((min-dt (floor internal-time-units-per-second 25)))
@@ -1142,30 +1253,74 @@ to Roto-Control. Allocates 0 B when state is unchanged."
                 (setf (aref smeters (1+ idx)) mr)
                 (%tx-cc ctrl +roto-cc-status+ (+ +roto-meter-0+ idx 1) mr)))))))))
 
+(defun %try-auto-reconnect (ctrl sess now)
+  "Periodically rediscover and open Roto-Control when disconnected (0 B between 2s intervals)."
+  (when (and (< (%mc-fd ctrl) 0)
+             (%mc-auto-reconnect-p ctrl)
+             (null (%mc-tx-hook ctrl))
+             (>= (- now (%mc-last-retry-tick ctrl)) (* 2 internal-time-units-per-second)))
+    (setf (%mc-last-retry-tick ctrl) now)
+    (let ((path (discover-roto-control-path)))
+      (if path
+          (multiple-value-bind (new-fd err) (%open-rawmidi-fd path)
+            (if (>= new-fd 0)
+                (progn
+                  (setf (%mc-fd ctrl) new-fd
+                        (midi-controller-device-path ctrl) path
+                        (%mc-is-roto-p ctrl) t
+                        (%mc-last-open-errno ctrl) 0
+                        (midi-controller-roto-connected-p ctrl) nil
+                        (%mc-plugin-mode-p ctrl) nil
+                        (%mc-last-ping-tick ctrl) now)
+                  (%flush-tx-queue ctrl)
+                  (%reset-parser ctrl)
+                  (%reset-shadows ctrl)
+                  (%drain-rx-fd ctrl)
+                  (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-daw-started+)
+                  (%update-status-text ctrl sess)
+                  t)
+                (progn
+                  (setf (midi-controller-device-path ctrl) path
+                        (%mc-is-roto-p ctrl) t
+                        (%mc-last-open-errno ctrl) err)
+                  (%update-status-text ctrl sess))))
+          (progn
+            (setf (%mc-last-open-errno ctrl) 0)
+            (%update-status-text ctrl sess))))))
+
 (defun poll-midi-controller (ctrl sess)
-  "Nonblocking per-frame ALSA RawMIDI RX poll + bidirectional Roto sync (0 B idle).
+  "Nonblocking per-frame ALSA RawMIDI RX poll + dead-fd recovery + hot-plug reconnect + Roto sync (0 B idle).
 Returns T if DEFTAPE session state changed and UI should repaint."
   (unless (and ctrl sess)
     (return-from poll-midi-controller nil))
   (let ((changed nil)
-        (fd (%mc-fd ctrl)))
-    ;; Periodic DAW_STARTED nudge every 2s until Roto-Control connects in MIX mode
-    (when (and (>= fd 0) (%mc-is-roto-p ctrl) (not (midi-controller-roto-connected-p ctrl)))
-      (let ((now (get-internal-real-time)))
+        (now (get-internal-real-time)))
+    ;; Auto-rediscover Roto-Control every 2s if fd is closed (e.g. after power cycle or EBUSY)
+    (when (< (%mc-fd ctrl) 0)
+      (when (%try-auto-reconnect ctrl sess now)
+        (setf changed t)))
+    (let ((fd (%mc-fd ctrl)))
+      ;; Periodic DAW_STARTED nudge every 2s until Roto-Control connects in MIX mode
+      (when (and (>= fd 0) (%mc-is-roto-p ctrl) (not (midi-controller-roto-connected-p ctrl)))
         (when (>= (- now (%mc-last-ping-tick ctrl)) (* 2 internal-time-units-per-second))
           (setf (%mc-last-ping-tick ctrl) now)
-          (%tx-roto-sysex ctrl +grp-general+ +cmd-daw-started+))))
-    ;; Nonblocking read loop (0 B when EAGAIN via sb-unix:unix-read)
-    (when (>= fd 0)
-      (let ((buf (%mc-rx-buf ctrl)))
-        (loop
-          (multiple-value-bind (n err)
-              (sb-sys:with-pinned-objects (buf)
-                (sb-unix:unix-read fd (sb-sys:vector-sap buf) 512))
-            (declare (ignore err))
-            (when (or (null n) (<= (the fixnum n) 0)) (return))
-            (when (feed-midi-bytes ctrl sess buf (the fixnum n))
-              (setf changed t))))))
+          (%tx-roto-sysex-immediate ctrl +grp-general+ +cmd-daw-started+)))
+      ;; Nonblocking read loop (0 B when EAGAIN via sb-unix:unix-read; detects ENODEV/EIO/EBADF)
+      (when (>= fd 0)
+        (let ((buf (%mc-rx-buf ctrl)))
+          (loop
+            (multiple-value-bind (n err)
+                (sb-sys:with-pinned-objects (buf)
+                  (sb-unix:unix-read fd (sb-sys:vector-sap buf) 512))
+              (cond
+                ((and n (plusp (the fixnum n)))
+                 (when (feed-midi-bytes ctrl sess buf (the fixnum n))
+                   (setf changed t)))
+                ((and (null n) (%fatal-io-errno-p err))
+                 (%handle-fd-disconnect ctrl sess)
+                 (setf changed t)
+                 (return))
+                (t (return))))))))
+    (%drain-tx-queue ctrl sess)
     (sync-midi-controller ctrl sess)
-    (%drain-tx-queue ctrl)
     changed))

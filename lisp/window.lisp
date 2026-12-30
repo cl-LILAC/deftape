@@ -1768,11 +1768,15 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                       (:cycle-aux-out (s:cycle-aux-out-pair reel a1))
                       (:reconnect-roto
                        (let ((ctrl (mc:reconnect-midi-controller reel)))
-                         (s::set-toast reel (if (mc:midi-controller-connected-p ctrl)
-                                                (format nil "MIDI connected: ~a (~a)"
-                                                        (mc:midi-controller-device-path ctrl)
-                                                        (mc:midi-controller-status-text ctrl))
-                                                "No Roto-Control / RawMIDI controller found"))))
+                         (s::set-toast reel
+                                       (cond
+                                         ((mc:midi-controller-connected-p ctrl)
+                                          (format nil "ROTO reset & handshake sent (~a)"
+                                                  (mc:midi-controller-device-path ctrl)))
+                                         ((string= (mc:midi-controller-status-text ctrl) "ROTO: BUSY")
+                                          (format nil "ROTO busy (~a held by another process)"
+                                                  (or (mc:midi-controller-device-path ctrl) "midi")))
+                                         (t "No Roto-Control / RawMIDI controller found")))))
                       (:rescan (s:rescan-rig reel))
                       (:restart-eng (s:restart-engine reel)))
                     (ui-invalidate v)))))))
@@ -1902,6 +1906,12 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
                (typep (win:native-window-app w) 'deftape-app))
       (return w))))
 
+(defun open-view (session)
+  "Return the PORTASTUDIO-VIEW for any live DEFTAPE window in SESSION (even on a background activity)."
+  (let ((w (deftape-window session)))
+    (when w
+      (app-view (win:native-window-app w)))))
+
 (defun live-view (session)
   (let ((w (deftape-window session))
         (engine (session:session-engine session)))
@@ -1914,26 +1924,26 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 (defun moving-p (session)
   "Return T when DEFTAPE requires high-rate repainting (playing/recording/head-motion/metering/MIDI TX burst)."
   (ignore-errors
-    (let ((v (live-view session)))
-      (when v
-        (let ((reel (view-reel v)))
-          (or (s:session-moving-p reel)
-              (mc:midi-controller-tx-pending-p (s:session-midi-ctrl reel))))))))
+    (let ((v (live-view session))
+          (av (open-view session)))
+      (or (and v (s:session-moving-p (view-reel v)))
+          (and av (mc:midi-controller-tx-pending-p (s:session-midi-ctrl (view-reel av))))))))
 
 (defun poll (session)
-  "Session poller: pull atomic telemetry from C engine and MIDI/Roto-Control, repaint only on change."
+  "Session poller: always keep Roto-Control MIDI alive across activities; repaint only when DEFTAPE is visible."
   (ignore-errors
-    (let ((v (live-view session)))
-      (when v
-        (let ((reel (view-reel v)))
+    (let ((av (open-view session))
+          (vis (live-view session)))
+      (when av
+        (let ((reel (view-reel av)))
           ;; Auto-attach MIDI/Roto-Control on first poll after live Tier 2 hot-reload
           (when (null (s:session-midi-ctrl reel))
             (mc:reconnect-midi-controller reel)
-            (ui-invalidate v))
-          (let ((c1 (s:poll-telemetry reel))
+            (when vis (ui-invalidate vis)))
+          (let ((c1 (when vis (s:poll-telemetry reel)))
                 (c2 (mc:poll-midi-controller (s:session-midi-ctrl reel) reel)))
-            (when (or c1 c2)
-              (ui-invalidate v))))))))
+            (when (and vis (or c1 c2))
+              (ui-invalidate vis))))))))
 
 (define-command open-deftape ((object presentation-object)) ()
   "Open the DEFTAPE Portastudio 3240 workstation."
@@ -1963,7 +1973,7 @@ track, and sculpted concave brushed-metal (or crimson Master) fader cap sprite."
 
 (defun deftape-package-version ()
   "Return the active DEFTAPE Tier 2 package SemVer string."
-  "0.3.2")
+  "0.3.3")
 
 (defun deftape-package-self-check ()
   "Headlessly verify DEFTAPE UI instantiation, PS1/PS2 3D deck rendering, sprite atlas,
