@@ -1374,6 +1374,8 @@
       (setf (track-state-stereo-head-p tr) (not (track-state-stereo-head-p tr)))
       (when (track-state-stereo-head-p tr)
         (setf (track-state-patched-p mate) (track-state-patched-p tr))
+        (when (= (session-selected-track sess) (1+ idx))
+          (setf (session-selected-track sess) idx))
         (dotimes (b eng:+aux-bus-count+)
           (%set-track-send-slot! mate b (track-aux-send tr b))))
       (push-track-to-engine sess idx)

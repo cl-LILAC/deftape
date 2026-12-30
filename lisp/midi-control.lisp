@@ -168,6 +168,8 @@
    (shadow-vu-states  :initform (make-array 8 :element-type 'fixnum :initial-element -1) :reader %mc-shadow-vu-states)
    (shadow-names      :initform (make-array 8 :initial-element nil) :reader %mc-shadow-names)
    (shadow-colors     :initform (make-array 8 :element-type 'fixnum :initial-element -1) :reader %mc-shadow-colors)
+   (shadow-slot-tracks :initform (make-array 8 :element-type 'fixnum :initial-element -2) :accessor %mc-shadow-slot-tracks-slot)
+   (shadow-slot-stereo :initform (make-array 8 :element-type 'fixnum :initial-element -1) :accessor %mc-shadow-slot-stereo-slot)
    (shadow-transport  :initform -1     :accessor %mc-shadow-transport)
    (shadow-bank-first :initform -1     :accessor %mc-shadow-bank-first)
    (shadow-layer      :initform nil    :accessor %mc-shadow-layer)
@@ -607,6 +609,16 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
          (rec  (if (and e (eng:engine-recording-p e)) 1 0)))
     (%tx-roto-sysex ctrl +grp-general+ +cmd-transport-status+ play 0 rec 0 0 0 0 0)))
 
+(defun %mc-shadow-slot-tracks (ctrl)
+  "Return CTRL's 8-slot track-index shadow vector (lazy init for live hot-reload safety, 0 B steady-state)."
+  (or (and (slot-boundp ctrl 'shadow-slot-tracks) (%mc-shadow-slot-tracks-slot ctrl))
+      (setf (%mc-shadow-slot-tracks-slot ctrl) (make-array 8 :element-type 'fixnum :initial-element -2))))
+
+(defun %mc-shadow-slot-stereo (ctrl)
+  "Return CTRL's 8-slot stereo-head flag shadow vector (lazy init for live hot-reload safety, 0 B steady-state)."
+  (or (and (slot-boundp ctrl 'shadow-slot-stereo) (%mc-shadow-slot-stereo-slot ctrl))
+      (setf (%mc-shadow-slot-stereo-slot ctrl) (make-array 8 :element-type 'fixnum :initial-element -1))))
+
 (defun %reset-shadows (ctrl)
   "Invalidate all shadow caches so the next sync pushes a complete hardware refresh."
   (fill (%mc-shadow-knobs ctrl) -1)
@@ -615,6 +627,8 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
   (fill (%mc-shadow-vu-states ctrl) -1)
   (fill (%mc-shadow-names ctrl) nil)
   (fill (%mc-shadow-colors ctrl) -1)
+  (fill (%mc-shadow-slot-tracks ctrl) -2)
+  (fill (%mc-shadow-slot-stereo ctrl) -1)
   (fill (%mc-shadow-aux-names ctrl) nil)
   (setf (%mc-shadow-transport ctrl) -1
         (%mc-shadow-bank-first ctrl) -1
@@ -700,14 +714,87 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
     ((< first-idx 32) :b4)
     (t :pw)))
 
-(defun %slot->track-index (ctrl sess slot)
-  "Map Roto/MIDI 0..7 SLOT to DEFTAPE 0..35 track index (respecting :ACTIVE layer or bank page)."
+(defun %track-hidden-r-p (tracks idx)
+  "Return T if track IDX is the right-channel mate of a stereo-linked pair (0 B)."
+  (declare (type fixnum idx))
+  (and (> idx 0) (s:track-state-stereo-head-p (svref tracks (1- idx)))))
+
+(defun %normalize-track-index (sess idx)
+  "Normalize IDX to its stereo-head left channel if it is a hidden stereo-linked right channel (0 B)."
+  (declare (type fixnum idx))
+  (let* ((clamped (max 0 (min (1- eng:+max-tracks+) idx)))
+         (tracks (s:session-tracks sess)))
+    (if (%track-hidden-r-p tracks clamped) (1- clamped) clamped)))
+
+(defun %consolidated-track-count (sess)
+  "Return total number of non-hidden tracks across the 36-channel rig (0 B)."
+  (let ((tracks (s:session-tracks sess))
+        (cnt 0))
+    (declare (type fixnum cnt))
+    (dotimes (i eng:+max-tracks+ cnt)
+      (unless (%track-hidden-r-p tracks i)
+        (incf cnt)))))
+
+(defun %consolidated-nth-track (sess n)
+  "Return the raw track index (0..35) of the N-th consolidated (non-hidden) strip, or -1 if out of range (0 B)."
+  (declare (type fixnum n))
+  (when (>= n 0)
+    (let ((tracks (s:session-tracks sess))
+          (cur 0))
+      (declare (type fixnum cur))
+      (dotimes (i eng:+max-tracks+ -1)
+        (unless (%track-hidden-r-p tracks i)
+          (when (= cur n)
+            (return i))
+          (incf cur))))))
+
+(defun %track->consolidated-index (sess raw-idx)
+  "Map raw track index RAW-IDX (0..35) to its consolidated strip index (0 B)."
+  (declare (type fixnum raw-idx))
+  (let* ((target (%normalize-track-index sess raw-idx))
+         (tracks (s:session-tracks sess))
+         (cur 0))
+    (declare (type fixnum target cur))
+    (dotimes (i target cur)
+      (unless (%track-hidden-r-p tracks i)
+        (incf cur)))))
+
+(defun %current-list-length (sess)
+  "Return total consolidated track count for the current view (:ACTIVE visible count or full rig consolidated count) (0 B)."
   (if (eq (s:session-layer sess) :active)
-      (let ((vc (s:visible-strip-count sess))
-            (vis (s:visible-strip-indices sess)))
-        (if (< slot vc) (aref vis slot) -1))
-      (let ((idx (+ (midi-controller-bank-first-track ctrl) slot)))
-        (if (< idx eng:+max-tracks+) idx -1))))
+      (s:visible-strip-count sess)
+      (%consolidated-track-count sess)))
+
+(defun %clamp-bank-first (ctrl sess)
+  "Ensure BANK-FIRST-TRACK points to at least one track when consolidated count shrinks (0 B)."
+  (let* ((total (%current-list-length sess))
+         (cur (midi-controller-bank-first-track ctrl)))
+    (declare (type fixnum total cur))
+    (cond
+      ((<= total 0) (setf (midi-controller-bank-first-track ctrl) 0))
+      ((< cur 0) (setf (midi-controller-bank-first-track ctrl) 0))
+      ((>= cur total)
+       (setf (midi-controller-bank-first-track ctrl) (* 8 (floor (1- total) 8))))
+      (t cur))))
+
+(defun %roto-track-display-name (tr)
+  "Format track name for Roto-Control's 13-char OLED, appending \" ST\" for stereo-linked pairs."
+  (let ((nm (s:track-state-name tr)))
+    (if (s:track-state-stereo-head-p tr)
+        (let ((base (if (> (length nm) 10) (subseq nm 0 10) nm)))
+          (concatenate 'string base " ST"))
+        nm)))
+
+(defun %slot->track-index (ctrl sess slot)
+  "Map Roto/MIDI 0..7 SLOT to DEFTAPE 0..35 track index via continuous stereo-consolidated banks (0 B)."
+  (declare (type fixnum slot))
+  (let ((pos (+ (midi-controller-bank-first-track ctrl) slot)))
+    (declare (type fixnum pos))
+    (if (eq (s:session-layer sess) :active)
+        (let ((vc (s:visible-strip-count sess))
+              (vis (s:visible-strip-indices sess)))
+          (if (and (>= pos 0) (< pos vc)) (aref vis pos) -1))
+        (%consolidated-nth-track sess pos))))
 
 (defun %track-color-scheme (tr)
   (cond
@@ -749,12 +836,15 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
 ;;; ---------------------------------------------------------------------------
 
 (defun %push-roto-bank-details (ctrl sess)
-  "Send NUM_TRACKS + 8 bank slots + TRACK_DETAILS_END (Cubase 4.0+ RGB slot mode or Ableton fallback)."
+  "Send NUM_TRACKS + 8 stereo-consolidated bank slots + TRACK_DETAILS_END (Cubase 4.0+ RGB slot mode or Ableton fallback)."
   (when (midi-controller-roto-connected-p ctrl)
+    (%clamp-bank-first ctrl sess)
     (let ((am (midi-controller-all-tracks-mode ctrl))
           (cubase-p (%mc-cubase-mode-p ctrl))
           (snames (%mc-shadow-names ctrl))
-          (scols (%mc-shadow-colors ctrl)))
+          (scols (%mc-shadow-colors ctrl))
+          (stracks (%mc-shadow-slot-tracks ctrl))
+          (sstereo (%mc-shadow-slot-stereo ctrl)))
       (cond
         ;; Cubase 4.0+ mode: fixed 8 bank slots (0..7), SET_TRACK_DETAILS (0A 11) + 24-bit SET_TRACK_COLOUR (0A 13)
         (cubase-p
@@ -767,10 +857,12 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                         (col (%aux-roto-color b)))
                    (%tx-roto-set-track-details ctrl b nm 0 nil)
                    (%tx-roto-set-track-colour ctrl b col)
-                   (setf (aref snames b) nm (aref scols b) col)))
+                   (setf (aref snames b) nm (aref scols b) col
+                         (aref stracks b) -1 (aref sstereo b) 0)))
                (%tx-roto-set-track-details ctrl 7 "MASTER" 0 nil)
                (%tx-roto-set-track-colour ctrl 7 +col-master+)
-               (setf (aref snames 7) "MASTER" (aref scols 7) +col-master+)
+               (setf (aref snames 7) "MASTER" (aref scols 7) +col-master+
+                     (aref stracks 7) -1 (aref sstereo 7) 0)
                (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+))
              (progn
                (dotimes (slot 8)
@@ -778,21 +870,30 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                    (if (>= ti 0)
                        (let* ((tr (svref (s:session-tracks sess) ti))
                               (nm (s:track-state-name tr))
+                              (st-p (s:track-state-stereo-head-p tr))
+                              (disp (%roto-track-display-name tr))
                               (col (%track-color-scheme tr)))
-                         (%tx-roto-set-track-details ctrl slot nm 0 nil)
+                         (%tx-roto-set-track-details ctrl slot disp 0 nil)
                          (%tx-roto-set-track-colour ctrl slot col)
                          (setf (aref snames slot) nm
-                               (aref scols slot) col))
+                               (aref scols slot) col
+                               (aref stracks slot) ti
+                               (aref sstereo slot) (if st-p 1 0)))
                        (progn
                          (%tx-roto-reset-track-details ctrl slot)
                          (setf (aref snames slot) nil
-                               (aref scols slot) -1)))))
+                               (aref scols slot) -1
+                               (aref stracks slot) -1
+                               (aref sstereo slot) 0)))))
                (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
                (when (midi-controller-focus-mode-p ctrl)
-                 (let* ((sel-idx (max 0 (min (1- eng:+max-tracks+) (s:session-selected-track sess))))
-                        (sel-tr (svref (s:session-tracks sess) sel-idx)))
-                   (%tx-roto-daw-select-focus ctrl (mod sel-idx 8)
-                                              (s:track-state-name sel-tr)
+                 (let* ((sel-idx (%normalize-track-index sess (s:session-selected-track sess)))
+                        (sel-tr (svref (s:session-tracks sess) sel-idx))
+                        (sel-slot (or (loop for s below 8
+                                            when (= (aref stracks s) sel-idx) return s)
+                                      0)))
+                   (%tx-roto-daw-select-focus ctrl sel-slot
+                                              (%roto-track-display-name sel-tr)
                                               (%track-color-scheme sel-tr)))))))
         ;; Ableton (< 4.0.0) fallback
         ((= am 1)
@@ -803,19 +904,18 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                   (nm (s:aux-bus-name ab))
                   (col (%aux-roto-color b)))
              (%tx-roto-track-details ctrl b nm col nil)
-             (setf (aref snames b) nm (aref scols b) col)))
+             (setf (aref snames b) nm (aref scols b) col
+                   (aref stracks b) -1 (aref sstereo b) 0)))
          (%tx-roto-track-details ctrl 7 "MASTER" +col-master+ nil)
-         (setf (aref snames 7) "MASTER" (aref scols 7) +col-master+)
+         (setf (aref snames 7) "MASTER" (aref scols 7) +col-master+
+               (aref stracks 7) -1 (aref sstereo 7) 0)
          (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
          (%tx-roto-daw-select-track ctrl 7 "MASTER" +col-master+ nil))
         (t
-         (let* ((first-tr (if (eq (s:session-layer sess) :active)
-                              0
-                              (midi-controller-bank-first-track ctrl)))
-                (total (if (eq (s:session-layer sess) :active)
-                           (max 1 (min 8 (s:visible-strip-count sess)))
-                           eng:+max-tracks+))
-                (sel-idx (max 0 (min (1- eng:+max-tracks+) (s:session-selected-track sess))))
+         (let* ((first-tr (midi-controller-bank-first-track ctrl))
+                (total (max 1 (%current-list-length sess)))
+                (sel-idx (%normalize-track-index sess (s:session-selected-track sess)))
+                (sel-cidx (%track->consolidated-index sess sel-idx))
                 (sel-tr (svref (s:session-tracks sess) sel-idx)))
            (%tx-roto-sysex ctrl +grp-general+ +cmd-num-tracks+
                            (logand (ash total -7) #x7F) (logand total #x7F))
@@ -826,19 +926,27 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                (if (>= ti 0)
                    (let* ((tr (svref (s:session-tracks sess) ti))
                           (nm (s:track-state-name tr))
+                          (st-p (s:track-state-stereo-head-p tr))
+                          (disp (%roto-track-display-name tr))
                           (col (%track-color-scheme tr)))
                      ;; Always pass grouped-p=NIL: GT=1 means an Ableton Folder Group (non-armable!), not stereo.
-                     (%tx-roto-track-details ctrl (+ first-tr slot) nm col nil)
+                     (%tx-roto-track-details ctrl (+ first-tr slot) disp col nil)
                      (setf (aref snames slot) nm
-                           (aref scols slot) col))
+                           (aref scols slot) col
+                           (aref stracks slot) ti
+                           (aref sstereo slot) (if st-p 1 0)))
                    (setf (aref snames slot) nil
-                         (aref scols slot) -1))))
+                         (aref scols slot) -1
+                         (aref stracks slot) -1
+                         (aref sstereo slot) 0))))
            (%tx-roto-sysex ctrl +grp-general+ +cmd-track-details-end+)
-           (%tx-roto-daw-select-track ctrl sel-idx (s:track-state-name sel-tr)
+           (%tx-roto-daw-select-track ctrl sel-cidx (%roto-track-display-name sel-tr)
                                       (%track-color-scheme sel-tr) nil))))
-      ;; Re-assert knobs & LEDs cleanly after TRACK_DETAILS_END finishes draining
+      ;; Re-assert knobs, LEDs & VU meters cleanly after TRACK_DETAILS_END finishes draining
       (fill (%mc-shadow-knobs ctrl) -1)
       (fill (%mc-shadow-leds ctrl) -1)
+      (fill (%mc-shadow-meters ctrl) -1)
+      (fill (%mc-shadow-vu-states ctrl) -1)
       (setf (%mc-shadow-bank-first ctrl) (midi-controller-bank-first-track ctrl)
             (%mc-shadow-layer ctrl) (s:session-layer sess)))))
 
@@ -978,8 +1086,13 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
                 nil))
              ((= cmd +cmd-roto-daw-connected+)
               (%flush-tx-queue ctrl)
-              (setf (midi-controller-roto-connected-p ctrl) t
-                    (%mc-plugin-mode-p ctrl) nil)
+              (let ((cur-layer (s:session-layer sess)))
+                (setf (midi-controller-roto-connected-p ctrl) t
+                      (%mc-plugin-mode-p ctrl) nil
+                      (midi-controller-bank-first-track ctrl)
+                      (if (eq cur-layer :active)
+                          0
+                          (%track->consolidated-index sess (%layer->first-track cur-layer)))))
               (%reset-shadows ctrl)
               (%tx-roto-sysex ctrl +grp-mixer+ +mix-vu-points+ 87 113)
               ;; In Cubase 4.0+ mode, place the motorized 0 dB haptic detent at DEFTAPE unity (gain 0.75 = 12287)
@@ -990,33 +1103,53 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
               (sync-midi-controller ctrl sess :force t)
               t)
              ((and (= cmd +cmd-set-first-track+) (>= len 9))
-              (let ((ft (logior (ash (aref buf 7) 7) (aref buf 8))))
+              (let* ((ft (logior (ash (aref buf 7) 7) (aref buf 8)))
+                     (total (%current-list-length sess))
+                     (max-first (if (> total 0) (* 8 (floor (1- total) 8)) 0))
+                     (nxt (max 0 (min max-first (* 8 (floor ft 8))))))
                 (%flush-tx-queue ctrl)
-                (setf (midi-controller-bank-first-track ctrl) (max 0 (min 32 (* 8 (floor ft 8)))))
-                (when (= (midi-controller-all-tracks-mode ctrl) 0)
-                  (setf (s:session-layer sess) (%first-track->layer (midi-controller-bank-first-track ctrl)))
-                  (s:refresh-cached-counts sess))
+                (setf (midi-controller-bank-first-track ctrl) nxt)
+                (when (and (= (midi-controller-all-tracks-mode ctrl) 0)
+                           (not (eq (s:session-layer sess) :active)))
+                  (let ((first-ti (%slot->track-index ctrl sess 0)))
+                    (when (>= first-ti 0)
+                      (setf (s:session-layer sess) (%first-track->layer first-ti))
+                      (s:refresh-cached-counts sess))))
                 (%reset-shadows ctrl)
                 (sync-midi-controller ctrl sess :force t)
                 t))
              ((or (= cmd +cmd-page-left+) (= cmd +cmd-page-right+))
-              (let* ((delta (if (= cmd +cmd-page-left+) -8 8))
-                     (nxt (max 0 (min 32 (+ (midi-controller-bank-first-track ctrl) delta)))))
+              (let* ((cur (midi-controller-bank-first-track ctrl))
+                     (total (%current-list-length sess))
+                     (nxt (if (= cmd +cmd-page-left+)
+                              (max 0 (- cur 8))
+                              (if (< (+ cur 8) total) (+ cur 8) cur))))
                 (%flush-tx-queue ctrl)
-                (setf (midi-controller-bank-first-track ctrl) nxt
-                      (s:session-layer sess) (%first-track->layer nxt))
-                (s:refresh-cached-counts sess)
+                (setf (midi-controller-bank-first-track ctrl) nxt)
+                (unless (eq (s:session-layer sess) :active)
+                  (let ((first-ti (%slot->track-index ctrl sess 0)))
+                    (when (>= first-ti 0)
+                      (setf (s:session-layer sess) (%first-track->layer first-ti))
+                      (s:refresh-cached-counts sess))))
                 (%reset-shadows ctrl)
+                ;; Preserve our consolidated bank offset instead of snapping back to layer start
+                (setf (%mc-shadow-layer ctrl) (s:session-layer sess))
                 (sync-midi-controller ctrl sess :force t)
                 t))
              ((and (= cmd +cmd-roto-select-track+) (>= len 9))
               (let* ((raw (logior (ash (aref buf 7) 7) (aref buf 8)))
-                     (ti (if (%mc-cubase-mode-p ctrl)
-                             (%slot->track-index ctrl sess raw)
-                             raw)))
+                     (ti (cond
+                           ((%mc-cubase-mode-p ctrl)
+                            (%slot->track-index ctrl sess raw))
+                           ((eq (s:session-layer sess) :active)
+                            (let ((vc (s:visible-strip-count sess))
+                                  (vis (s:visible-strip-indices sess)))
+                              (if (and (>= raw 0) (< raw vc)) (aref vis raw) -1)))
+                           (t (%consolidated-nth-track sess raw)))))
                 (when (<= 0 ti (1- eng:+max-tracks+))
                   (setf (s:session-selected-track sess) ti)
                   (%reset-shadows ctrl)
+                  (setf (%mc-shadow-layer ctrl) (s:session-layer sess))
                   (sync-midi-controller ctrl sess :force t)
                   t)))
              ((= cmd +cmd-req-transport+)
@@ -1184,16 +1317,26 @@ Detects fatal write errnos (ENODEV/EIO/EBADF) and closes the stale fd immediatel
             (:bank-prev
              (when (>= val 64)
                (let ((nxt (max 0 (- (midi-controller-bank-first-track ctrl) 8))))
-                 (setf (midi-controller-bank-first-track ctrl) nxt
-                       (s:session-layer sess) (%first-track->layer nxt))
-                 (s:refresh-cached-counts sess)
+                 (setf (midi-controller-bank-first-track ctrl) nxt)
+                 (unless (eq (s:session-layer sess) :active)
+                   (let ((first-ti (%slot->track-index ctrl sess 0)))
+                     (when (>= first-ti 0)
+                       (setf (s:session-layer sess) (%first-track->layer first-ti))
+                       (s:refresh-cached-counts sess))))
+                 (setf (%mc-shadow-layer ctrl) (s:session-layer sess))
                  (setf changed t))))
             (:bank-next
              (when (>= val 64)
-               (let ((nxt (min 32 (+ (midi-controller-bank-first-track ctrl) 8))))
-                 (setf (midi-controller-bank-first-track ctrl) nxt
-                       (s:session-layer sess) (%first-track->layer nxt))
-                 (s:refresh-cached-counts sess)
+               (let* ((cur (midi-controller-bank-first-track ctrl))
+                      (total (%current-list-length sess))
+                      (nxt (if (< (+ cur 8) total) (+ cur 8) cur)))
+                 (setf (midi-controller-bank-first-track ctrl) nxt)
+                 (unless (eq (s:session-layer sess) :active)
+                   (let ((first-ti (%slot->track-index ctrl sess 0)))
+                     (when (>= first-ti 0)
+                       (setf (s:session-layer sess) (%first-track->layer first-ti))
+                       (s:refresh-cached-counts sess))))
+                 (setf (%mc-shadow-layer ctrl) (s:session-layer sess))
                  (setf changed t))))))))))
 
 (defun %handle-cc-message (ctrl sess ch cc val)
@@ -1325,40 +1468,56 @@ to Roto-Control. Defers raw CC updates until queued SysEx setup frames finish dr
         (%tx-roto-sysex ctrl +grp-mixer+ +mix-num-sends+ eng:+aux-bus-count+)
         (%tx-roto-send-names ctrl sess)))
 
-    ;; 2) Sync bank/layer switch (full push) OR in-place single-slot track name/arm-color update (0A 11)!
+    ;; 2) Sync bank/layer switch or stereo-link consolidation shift (full push)
+    ;;    OR in-place single-slot track name/arm-color update (0A 11)!
     (let* ((cur-layer (s:session-layer sess))
-           (layer-changed (or force (not (eq cur-layer (%mc-shadow-layer ctrl)))))
-           (bank-dirty (or layer-changed
+           (layer-changed (not (eq cur-layer (%mc-shadow-layer ctrl))))
+           (bank-dirty (or force
+                           layer-changed
                            (and aux-dirty (= (midi-controller-all-tracks-mode ctrl) 1)))))
-      (when layer-changed
-        (unless (eq cur-layer :active)
-          (setf (midi-controller-bank-first-track ctrl) (%layer->first-track cur-layer))))
+      (when (and layer-changed (not force))
+        (setf (midi-controller-bank-first-track ctrl)
+              (if (eq cur-layer :active)
+                  0
+                  (%track->consolidated-index sess (%layer->first-track cur-layer)))))
+      (%clamp-bank-first ctrl sess)
+      (when (/= (midi-controller-bank-first-track ctrl) (%mc-shadow-bank-first ctrl))
+        (setf bank-dirty t))
       (cond
         (bank-dirty
          (%push-roto-bank-details ctrl sess))
         ((= (midi-controller-all-tracks-mode ctrl) 0)
-         (let ((first-tr (if (eq cur-layer :active) 0 (midi-controller-bank-first-track ctrl)))
-               (cubase-p (%mc-cubase-mode-p ctrl))
-               (vacant-changed nil))
+         (let ((stracks (%mc-shadow-slot-tracks ctrl))
+               (sstereo (%mc-shadow-slot-stereo ctrl))
+               (topology-changed nil))
+           ;; First check if ANY slot shifted track index or toggled stereo-link (0 B!)
            (dotimes (slot 8)
-             (let ((ti (%slot->track-index ctrl sess slot)))
-               (if (>= ti 0)
-                   (let* ((tr (svref (s:session-tracks sess) ti))
-                          (nm (s:track-state-name tr))
-                          (col (%track-color-scheme tr)))
-                     (when (or (not (eq nm (aref snames slot)))
-                               (/= col (aref scols slot)))
-                       (setf (aref snames slot) nm
-                             (aref scols slot) col)
-                       (if cubase-p
-                           (progn
-                             (%tx-roto-set-track-details ctrl slot nm 0 nil)
-                             (%tx-roto-set-track-colour ctrl slot col))
-                           (%tx-roto-set-track-details ctrl (+ first-tr slot) nm col nil))))
-                   (when (aref snames slot)
-                     (setf vacant-changed t)))))
-           (when vacant-changed
-             (%push-roto-bank-details ctrl sess))))))
+             (let* ((ti (%slot->track-index ctrl sess slot))
+                    (st-bit (if (and (>= ti 0) (s:track-state-stereo-head-p (svref (s:session-tracks sess) ti))) 1 0)))
+               (when (or (/= ti (aref stracks slot))
+                         (/= st-bit (aref sstereo slot)))
+                 (setf topology-changed t)
+                 (return))))
+           (if topology-changed
+               (%push-roto-bank-details ctrl sess)
+               (let ((first-tr (midi-controller-bank-first-track ctrl))
+                     (cubase-p (%mc-cubase-mode-p ctrl)))
+                 (dotimes (slot 8)
+                   (let ((ti (aref stracks slot)))
+                     (when (>= ti 0)
+                       (let* ((tr (svref (s:session-tracks sess) ti))
+                              (nm (s:track-state-name tr))
+                              (col (%track-color-scheme tr)))
+                         (when (or (not (eq nm (aref snames slot)))
+                                   (/= col (aref scols slot)))
+                           (let ((disp (%roto-track-display-name tr)))
+                             (setf (aref snames slot) nm
+                                   (aref scols slot) col)
+                             (if cubase-p
+                                 (progn
+                                   (%tx-roto-set-track-details ctrl slot disp 0 nil)
+                                   (%tx-roto-set-track-colour ctrl slot col))
+                                 (%tx-roto-set-track-details ctrl (+ first-tr slot) disp col nil))))))))))))))
 
     ;; 3) Sync Transport LEDs (SysEx)
     (let* ((e (s:session-engine sess))

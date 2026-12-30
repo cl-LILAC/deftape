@@ -320,20 +320,107 @@
                                   tx-log)
                             "Released Roto knob should resume motorized feedback")
 
-               ;; Bank paging RIGHT (0A 15) -> moves to :b2 (tracks 8..15)
+               ;; Bank paging RIGHT (0A 15): make-headless-reel has 0-1 & 6-7 stereo-linked,
+               ;; so bank 0 is (0 2 3 4 5 6 8 9) and bank 1 (first consolidated=8) starts at track 10 (:b2)!
                (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x15 #xF7))
                (assert-true (and (= (mc:midi-controller-bank-first-track ctrl) 8)
-                                 (eq (s:session-layer reel) :b2))
-                            "Roto PAGE_RIGHT should advance to bank :b2 (first track 8)")
+                                 (eq (s:session-layer reel) :b2)
+                                 (= (deftape.midi::%slot->track-index ctrl reel 0) 10))
+                            "Roto PAGE_RIGHT should advance to consolidated offset 8 (track 10, :b2)")
 
-               ;; Generic Layer-1 CC on Channel 1 (CC 24 = aux1 slot 0, CC 32 = aux2 slot 0 -> track 8)
+               ;; Generic Layer-1 CC on Channel 1 (CC 24 = aux1 slot 0, CC 32 = aux2 slot 0 -> track 10)
                (mc:feed-midi-bytes ctrl reel (u8 #xB0 24 127 #xB0 32 64))
-               (assert-true (> (s:track-state-aux1-send (svref (s:session-tracks reel) 8)) 0.99f0)
-                            "Generic CC 24 should set slot 0 (track 8) aux1-send")
-               (assert-true (< (abs (- (s:track-state-aux2-send (svref (s:session-tracks reel) 8)) 0.50f0)) 0.02f0)
-                            "Generic CC 32 should set slot 0 (track 8) aux2-send")
+               (assert-true (> (s:track-state-aux1-send (svref (s:session-tracks reel) 10)) 0.99f0)
+                            "Generic CC 24 should set slot 0 (consolidated track 10) aux1-send")
+               (assert-true (< (abs (- (s:track-state-aux2-send (svref (s:session-tracks reel) 10)) 0.50f0)) 0.02f0)
+                            "Generic CC 32 should set slot 0 (consolidated track 10) aux2-send")
 
-               ;; 0 B steady-state idle gate on poll-midi-controller (connected Roto, no changes!)
+               ;; 4b-bis. Option A dynamic stereo-link consolidation & re-insertion on Roto-Control
+               ;; Return to bank 0 (:b1) and Level knob mode
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x14 #xF7)) ; PAGE_LEFT -> 0
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0C #x01 0 0 0 0 #xF7)) ; Level + Mute
+               ;; Default headless reel has 0-1 and 6-7 stereo-linked -> bank 0 is (0 2 3 4 5 6 8 9)
+               (assert-true (equal (loop for s below 8 collect (deftape.midi::%slot->track-index ctrl reel s))
+                                   '(0 2 3 4 5 6 8 9))
+                            "Default headless reel (0-1 & 6-7 linked) must consolidate bank 0 to (0 2 3 4 5 6 8 9)")
+               ;; Split 0-1 and 6-7 to mono first -> bank 0 re-inserts tracks 1 & 7 -> (0 1 2 3 4 5 6 7)
+               (setf tx-log '())
+               (s:toggle-stereo-link reel 0)
+               (s:toggle-stereo-link reel 6)
+               (mc:sync-midi-controller ctrl reel)
+               (assert-true (tx-has-sysex-p #x0A #x08)
+                            "Splitting stereo pairs must push updated bank (TRACK_DETAILS_END)")
+               (assert-true (equal (loop for s below 8 collect (deftape.midi::%slot->track-index ctrl reel s))
+                                   '(0 1 2 3 4 5 6 7))
+                            "After splitting 0-1 and 6-7, bank 0 must restore all mono slots (0 1 2 3 4 5 6 7)")
+
+               ;; Now link Ch 1+2 (track 0 stereo-head): track 1 disappears, Ch 3..9 slide left into slots 1..7!
+               (setf tx-log '())
+               (s:toggle-stereo-link reel 0)
+               (mc:sync-midi-controller ctrl reel)
+               (assert-true (tx-has-sysex-p #x0A #x08)
+                            "Stereo-linking a pair must push updated consolidated bank (TRACK_DETAILS_END)")
+               (assert-true (equal (loop for s below 8 collect (deftape.midi::%slot->track-index ctrl reel s))
+                                   '(0 2 3 4 5 6 7 8))
+                            "After linking Ch 1-2, Roto slots 0..7 must consolidate to tracks (0 2 3 4 5 6 7 8)")
+               ;; Check OLED label for slot 0 has " ST" suffix
+               (assert-true (some (lambda (pkt)
+                                    (and (>= (length pkt) 22)
+                                         (= (aref pkt 5) #x0A) (= (aref pkt 6) #x11)
+                                         (= (aref pkt 8) 0)
+                                         (search " ST" (map 'string #'code-char (subseq pkt 9 22)))))
+                                  tx-log)
+                            "Stereo-linked slot 0 OLED label must include ' ST' indicator")
+               ;; Knob 1 (CC 13/45) now controls track 2 (Ch 3), NOT hidden track 1!
+               (let ((t1-before (s:track-state-gain (svref (s:session-tracks reel) 1))))
+                 (mc:feed-midi-bytes ctrl reel (u8 #xBF 13 127 #xBF 45 127))
+                 (assert-true (> (s:track-state-gain (svref (s:session-tracks reel) 2)) 0.99f0)
+                              "Consolidated slot 1 knob must control track 2")
+                 (assert-true (= (s:track-state-gain (svref (s:session-tracks reel) 1)) t1-before)
+                              "Hidden right-channel track 1 must NOT be modified by slot 1 knob"))
+               ;; Knob 7 (CC 19/51) now controls track 8 (Ch 9, pulled up from B2!)
+               (mc:feed-midi-bytes ctrl reel (u8 #xBF 19 64 #xBF 51 0))
+               (assert-true (< (abs (- (s:track-state-gain (svref (s:session-tracks reel) 8)) 0.50f0)) 0.01f0)
+                            "Consolidated slot 7 knob must control track 8 (Ch 9)")
+
+               ;; Link Ch 3+4 (track 2) too -> slots 0..7 become (0 2 4 5 6 7 8 9), PAGE_RIGHT -> (10..17)
+               (s:toggle-stereo-link reel 2)
+               (mc:sync-midi-controller ctrl reel)
+               (assert-true (equal (loop for s below 8 collect (deftape.midi::%slot->track-index ctrl reel s))
+                                   '(0 2 4 5 6 7 8 9))
+                            "After linking Ch 1-2 & 3-4, slots 0..7 must be (0 2 4 5 6 7 8 9)")
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x15 #xF7)) ; PAGE_RIGHT
+               (assert-true (equal (loop for s below 8 collect (deftape.midi::%slot->track-index ctrl reel s))
+                                   '(10 11 12 13 14 15 16 17))
+                            "PAGE_RIGHT after 2 stereo links must show continuous tracks (10..17) with zero gaps")
+
+               ;; Page back left and SPLIT Ch 1+2 back to mono -> track 1 cleanly re-inserts at slot 1!
+               (mc:feed-midi-bytes ctrl reel (u8 #xF0 #x00 #x22 #x03 #x02 #x0A #x14 #xF7)) ; PAGE_LEFT
+               (setf tx-log '())
+               (s:toggle-stereo-link reel 0)
+               (mc:sync-midi-controller ctrl reel)
+               (assert-true (tx-has-sysex-p #x0A #x08)
+                            "Splitting a stereo pair must push updated bank with re-inserted R channel")
+               (assert-true (equal (loop for s below 8 collect (deftape.midi::%slot->track-index ctrl reel s))
+                                   '(0 1 2 4 5 6 7 8))
+                            "After splitting Ch 1-2, track 1 must re-insert at slot 1 -> (0 1 2 4 5 6 7 8)")
+               ;; Check near-end PW layer emits RESET_TRACK_DETAILS (0A 12) for trailing empty slots
+               (setf tx-log '()
+                     (s:session-layer reel) :pw)
+               (s:refresh-cached-counts reel)
+               (mc:sync-midi-controller ctrl reel)
+               (assert-true (tx-has-sysex-p #x0A #x12)
+                            "Near-end PW layer must emit RESET_TRACK_DETAILS (0A 12) for empty trailing slots")
+               (assert-true (equal (loop for s below 8 collect (deftape.midi::%slot->track-index ctrl reel s))
+                                   '(32 34 35 -1 -1 -1 -1 -1))
+                            "PW layer (with 32-33 linked) must map to (32 34 35 -1 -1 -1 -1 -1)")
+               ;; Return to :b1 with Ch 3+4 still linked for 0 B steady-state idle gate below!
+               (setf (s:session-layer reel) :b1)
+               (s:refresh-cached-counts reel)
+               (mc:sync-midi-controller ctrl reel)
+               (format t "[PASS] Roto-Control Option A dynamic stereo-link consolidation & split re-insertion~%")
+
+               ;; 0 B steady-state idle gate on poll-midi-controller (connected Roto, stereo-linked, no changes!)
                (setf (deftape.midi::%mc-tx-hook ctrl) nil) ; remove test closure
                (mc:poll-midi-controller ctrl reel)         ; warm up
                (let ((b0 (sb-ext:get-bytes-consed)))
